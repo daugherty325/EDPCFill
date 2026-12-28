@@ -40,8 +40,11 @@ class PrintingRefreshTests(unittest.TestCase):
                 found, _ = client._get_prints_from_bulk_or_api('Angel', lambda _: None, force_refresh=True)
             search.assert_called_once_with('star-oracle', unittest.mock.ANY, card_name='Angel')
             self.assertEqual(found, cards)
-            client._printings_cache_path('Angel').write_text(json.dumps(cards))
-            self.assertEqual(client._recent_refresh('Angel')[0], cards)
+            metadata = client._printings_cache_path('Angel')
+            metadata.write_text(json.dumps(cards))
+            # Avoid sub-second skew between the Windows filesystem and system clocks.
+            with patch.object(core.time, 'time', return_value=metadata.stat().st_mtime + 1):
+                self.assertEqual(client._recent_refresh('Angel')[0], cards)
             self.assertEqual(client._get_cached_cards('Angel', lambda _: None)[0], cards)
 
     def test_refresh_writes_complete_name_cache_not_shared_oracle_cache(self):

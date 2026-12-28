@@ -103,3 +103,46 @@ test('PDF download uses the server filename and keeps the blob alive for the sav
   timers.forEach(fn => fn());
   assert.equal(revoked, 'blob:pdf');
 });
+
+test('desktop PDF bypasses fetch and reports cancellation accurately', async () => {
+  for (const saved of [true, false]) {
+    const els = {downloadPdf: {}, pdfProgress: {}, pdfProgressBar: {}, pdfProgressText: {}, pdfFilename: {}, status: {}};
+    const context = vm.createContext({
+      els, state: {printCards: Array(99).fill({preference_id:'id'})}, printSettings: () => ({}),
+      api: async () => ({operation_id:'op'}),
+      waitForOperation: async () => ({filename:'cards.pdf', native_save:true}),
+      artPicker: {savePdf: async (id, filename) => {
+        assert.equal(id, 'op');
+        assert.equal(filename, 'cards.pdf');
+        return saved;
+      }},
+      toast() {}, setTimeout() {},
+    });
+    await vm.runInContext(section('async function downloadPrintablePdf()', 'function escapeHtml(') + 'downloadPrintablePdf()', context);
+    assert.equal(els.status.textContent, saved ? 'PDF saved.' : 'Save canceled.');
+  }
+});
+
+test('native save restricts source IDs and preserves the file on a write error', async t => {
+  const {savePdf} = require('./save-pdf');
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'print-test-'));
+  t.after(() => fs.rmSync(dir, {recursive:true,force:true}));
+  const id = 'a'.repeat(32), source = path.join(dir,id+'.pdf'), destination = path.join(dir,'saved.pdf');
+  const data = Buffer.from('%PDF-1.4');
+  fs.writeFileSync(source, data);
+  await assert.rejects(savePdf(dir,'../file','test.pdf'), /Invalid PDF ID/);
+  await assert.rejects(savePdf(dir,id,'test.pdf',async () => ({filePath:path.join(dir,'missing','test.pdf')})));
+  assert.deepEqual(fs.readFileSync(source), data);
+  assert.equal(await savePdf(dir,id,'test.pdf',async opts => {
+    assert.equal(opts.defaultPath, 'test.pdf');
+    return {filePath:destination};
+  }),true);
+  assert.deepEqual(fs.readFileSync(destination), data);
+  assert.ok(!fs.existsSync(source));
+  fs.writeFileSync(source, data);
+  assert.equal(await savePdf(dir,id,'../file.pdf',async opts => {
+    assert.equal(opts.defaultPath,'cards.pdf');
+    return {canceled:true};
+  }),false);
+  assert.ok(!fs.existsSync(source));
+});

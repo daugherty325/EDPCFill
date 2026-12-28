@@ -1,4 +1,5 @@
-const { app, BrowserWindow, dialog, session } = require("electron");
+const { app, BrowserWindow, dialog, session, ipcMain } = require("electron");
+const { savePdf } = require("./save-pdf");
 const { spawn } = require("child_process");
 const fs = require("fs");
 const http = require("http");
@@ -8,6 +9,7 @@ const path = require("path");
 let mainWindow = null;
 let backendProcess = null;
 let backendPort = null;
+let pdfDir = null;
 let ownsBackend = false;
 let startupWindow = null;
 let installingUpdate = false;
@@ -73,6 +75,7 @@ async function startBackend() {
   const dataDir = path.join(app.getPath("userData"), "data");
   fs.mkdirSync(dataDir, { recursive: true });
   seedInitialData(dataDir);
+  pdfDir = fs.mkdtempSync(path.join(app.getPath("temp"), "mtg-pdf-"));
   backendProcess = spawn(command.executable, command.args, {
     cwd: app.isPackaged ? path.dirname(command.executable) : path.resolve(__dirname, ".."),
     env: {
@@ -80,6 +83,7 @@ async function startBackend() {
       MTG_ART_PICKER_HOST: "127.0.0.1",
       MTG_ART_PICKER_PORT: String(backendPort),
       MTG_ART_PICKER_DATA_DIR: dataDir,
+      MTG_ART_PICKER_PDF_DIR: pdfDir,
       MTG_ART_PICKER_RESOURCE_DIR: command.resourceDir,
     },
     windowsHide: true,
@@ -120,6 +124,13 @@ function stopOwnedBackend() {
 }
 
 function configureDownloads() {
+  ipcMain.handle("save-print-pdf", async (event, id, filename) => {
+    if (event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame ||
+        event.senderFrame.url !== `http://127.0.0.1:${backendPort}/`) {
+      throw new Error("Invalid PDF request.");
+    }
+    return savePdf(pdfDir, id, filename, options => dialog.showSaveDialog(mainWindow, options));
+  });
   session.defaultSession.on("will-download", (_event, item) => {
     const chosen = dialog.showSaveDialogSync(mainWindow, {
       title: "Save printable PDF",
@@ -142,7 +153,8 @@ async function createWindow() {
     backgroundColor: "#081018",
     title: "MTG Art Picker — Select First",
     show: false,
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true,
+      preload: path.join(__dirname, "preload.js") },
   });
   mainWindow.removeMenu();
   mainWindow.once("ready-to-show", () => mainWindow.show());
@@ -197,3 +209,9 @@ app.on("second-instance", () => {
 });
 app.on("window-all-closed", () => { if (!installingUpdate) app.quit(); });
 app.on("before-quit", stopOwnedBackend);
+app.on("quit", () => {
+  if (pdfDir) {
+    try { fs.rmSync(pdfDir, { recursive: true, force: true }); }
+    catch (error) { console.warn("PDF cleanup:", error.message); }
+  }
+});

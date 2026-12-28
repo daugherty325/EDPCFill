@@ -2460,6 +2460,15 @@ async function downloadPrintablePdf() {
       els.pdfProgressBar.value = percent;
       els.pdfProgressText.textContent = `${data.status || `Preparing ${cardCount} card(s)`} — ${Math.round(percent)}%`;
     });
+    if (operation.native_save) {
+      els.pdfProgressText.textContent = "PDF ready. Choose a save location.";
+      if (!globalThis.artPicker?.savePdf) throw new Error("The desktop save dialog is unavailable. Restart the app.");
+      const saved = await globalThis.artPicker.savePdf(started.operation_id, operation.filename);
+      els.pdfProgressText.textContent = saved ? "PDF saved." : "Save canceled.";
+      els.status.textContent = els.pdfProgressText.textContent;
+      if (saved) toast("Printable PDF saved. Print it at 100% / Actual size.");
+      return;
+    }
     const response = await fetch(`/api/pdf-download?id=${encodeURIComponent(started.operation_id)}`);
     if (!response.ok) {
       const data = await response.json();
@@ -3986,10 +3995,17 @@ def start_pdf_operation(payload: dict) -> str:
                     operation_id, percent, status
                 ),
             )
+            # Electron saves from a private session directory. Only the operation
+            # ID crosses the bridge, never the PDF or a renderer-supplied path.
+            pdf_dir = os.environ.get("MTG_ART_PICKER_PDF_DIR")
+            if pdf_dir:
+                (Path(pdf_dir) / f"{operation_id}.pdf").write_bytes(pdf_data)
+                pdf_data = None
             update_operation(
                 operation_id,
                 100,
                 f"PDF ready: {card_count} card(s) on {page_count} page(s).",
+                native_save=bool(pdf_dir),
                 state="done",
                 filename=filename,
                 card_count=card_count,

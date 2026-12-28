@@ -1,7 +1,7 @@
-name: Build and publish 1.3.40
+name: Build and publish 1.3.41
 on:
   push:
-    branches: [release/pdf-download-1.3.40]
+    branches: [release/pdf-download-1.3.41]
 permissions:
   contents: read
 concurrency: pdf-release-1-3-40
@@ -24,15 +24,16 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: python -m unittest discover -s outputs
       - run: node --test electron/print-lists.test.js electron/updater.test.js
+      - run: pnpm exec electron electron/pdf-smoke.js
       - run: pnpm run build:backend
       - run: pnpm run dist
       - name: Verify installer and metadata
         run: |
-          $exe = 'MTG-Art-Picker-Select-First-Setup-1.3.40.exe'
+          $exe = 'MTG-Art-Picker-Select-First-Setup-1.3.41.exe'
           $file = Get-Item "release/$exe"
           $hash = [Convert]::ToBase64String([Security.Cryptography.SHA512]::HashData([IO.File]::ReadAllBytes($file.FullName)))
           $meta = Get-Content release/latest.yml -Raw
-          if (!$meta.Contains("version: 1.3.40") -or !$meta.Contains("path: $exe") -or !$meta.Contains("sha512: $hash") -or !$meta.Contains("size: $($file.Length)")) { throw 'Invalid metadata' }
+          if (!$meta.Contains("version: 1.3.41") -or !$meta.Contains("path: $exe") -or !$meta.Contains("sha512: $hash") -or !$meta.Contains("size: $($file.Length)")) { throw 'Invalid metadata' }
           if ((Get-Item "release/$exe.blockmap").Length -lt 1) { throw 'Missing blockmap' }
           if (!(Test-Path 'release/win-unpacked/resources/tools/realesrgan-ncnn-vulkan/realesrgan-ncnn-vulkan.exe')) { throw 'Missing upscaler' }
       - name: Test packaged PDF download
@@ -89,12 +90,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          tag=v1.3.40
+          tag=v1.3.41
           current=$(gh release view --json tagName -q .tagName)
           test "$(printf '%s\n' "$tag" "$current" | sort -V | tail -1)" = "$tag"
           test "$current" != "$tag"
-          exe=MTG-Art-Picker-Select-First-Setup-1.3.40.exe
-          gh release create "$tag" --draft --target "$GITHUB_SHA" --title "MTG Art Picker 1.3.40" --notes "Fix printable PDF downloads with Unicode filenames and keep the PDF available while the save dialog opens." "$exe" "$exe.blockmap" latest.yml
+          exe=MTG-Art-Picker-Select-First-Setup-1.3.41.exe
+          gh release create "$tag" --draft --target "$GITHUB_SHA" --title "MTG Art Picker 1.3.41" --notes "Save printable PDFs directly through the Windows save dialog without fetching large PDFs into the browser." "$exe" "$exe.blockmap" latest.yml
           mkdir verify
           gh release download "$tag" --dir verify
           for f in "$exe" "$exe.blockmap" latest.yml; do cmp "$f" "verify/$f"; done
