@@ -35,6 +35,39 @@ jobs:
           if (!$meta.Contains("version: 1.3.40") -or !$meta.Contains("path: $exe") -or !$meta.Contains("sha512: $hash") -or !$meta.Contains("size: $($file.Length)")) { throw 'Invalid metadata' }
           if ((Get-Item "release/$exe.blockmap").Length -lt 1) { throw 'Missing blockmap' }
           if (!(Test-Path 'release/win-unpacked/resources/tools/realesrgan-ncnn-vulkan/realesrgan-ncnn-vulkan.exe')) { throw 'Missing upscaler' }
+      - name: Test packaged PDF download
+        shell: python
+        run: |
+          import json, os, socket, subprocess, tempfile, time, urllib.request
+          with socket.socket() as sock:
+              sock.bind(('127.0.0.1', 0))
+              port = sock.getsockname()[1]
+          with tempfile.TemporaryDirectory() as data:
+              env = dict(os.environ, MTG_ART_PICKER_PORT=str(port), MTG_ART_PICKER_DATA_DIR=data)
+              proc = subprocess.Popen(['release/win-unpacked/resources/backend/mtg-art-picker-backend.exe', '--no-browser', '--select-first'], env=env)
+              try:
+                  api = f'http://127.0.0.1:{port}/api/'
+                  for i in range(30):
+                      try:
+                          urllib.request.urlopen(api+'settings', timeout=3).close()
+                          break
+                      except OSError:
+                          time.sleep(1)
+                  payload = dict(filename='Gaea’s Cradle – 日本語', print_items=[dict(kind='list', title='Deck', entries=[dict(name='Forest', quantity=20)])])
+                  with urllib.request.urlopen(api+'start-pdf', json.dumps(payload).encode(), timeout=10) as response:
+                      op = json.load(response)['operation_id']
+                  for i in range(100):
+                      with urllib.request.urlopen(api+'operation?id='+op, timeout=10) as response:
+                          status = json.load(response)
+                      if status['state'] != 'running':
+                          break
+                      time.sleep(.2)
+                  assert status['state']=='done' and status['filename']==payload['filename']+'.pdf', status
+                  with urllib.request.urlopen(api+'pdf-download?id='+op, timeout=10) as response:
+                      assert response.read().startswith(b'%PDF-')
+              finally:
+                  proc.terminate()
+                  proc.wait(timeout=10)
       - uses: actions/upload-artifact@v4
         with:
           name: windows
