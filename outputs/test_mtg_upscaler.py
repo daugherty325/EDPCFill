@@ -12,8 +12,10 @@ class UpscaleValidationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.cache = UpscaleCache(Path(self.temp.name))
-        self.source = Path(self.temp.name) / "card.png"
+        # Windows TEMP may use an 8.3 alias. Match the cache's resolved keys.
+        root = Path(self.temp.name).resolve()
+        self.cache = UpscaleCache(root)
+        self.source = root / "card.png"
         Image.new("RGB", (40, 60), (80, 120, 160)).save(self.source)
         self.output = self.cache.output_path(self.source)
         self.output.parent.mkdir(parents=True, exist_ok=True)
