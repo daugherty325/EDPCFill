@@ -13,8 +13,7 @@ def is_allowed_scryfall_print(card: dict) -> bool:
     set_code = str(card.get("set") or "").casefold()
     set_name = str(card.get("set_name") or "").casefold()
     return (
-        "paper" in (card.get("games") or [])
-        and str(card.get("lang") or "en").casefold() == "en"
+        str(card.get("lang") or "en").casefold() == "en"
         and set_code != "plst"
         and set_name != "the list"
     )
@@ -65,7 +64,7 @@ def collect_known_stems(metadata_dir: Path) -> tuple[set[str], set[str]]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Remove unsupported non-paper Scryfall PNGs from the MTG art cache."
+        description="Remove hidden foreign-language and The List Scryfall PNGs from the MTG art cache."
     )
     parser.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR), help="Path to scryfall_art_cache.")
     parser.add_argument("--apply", action="store_true", help="Actually delete files. Without this, only reports.")

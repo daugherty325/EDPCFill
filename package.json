@@ -1,6 +1,6 @@
 {
   "name": "mtg-art-picker-desktop",
-  "version": "1.3.2",
+  "version": "1.3.40",
   "description": "Select-first MTG art picker and printable proxy PDF creator",
   "main": "electron/main.js",
   "author": "Local",
@@ -9,7 +9,8 @@
   "scripts": {
     "build:backend": "powershell -NoProfile -ExecutionPolicy Bypass -File electron/build-backend.ps1",
     "pack": "electron-builder --dir",
-    "dist": "electron-builder --win nsis"
+    "dist": "electron-builder --win nsis --publish never",
+    "test:updater": "node --test electron/updater.test.js"
   },
   "devDependencies": {
     "electron": "^37.2.3",
@@ -19,13 +20,22 @@
     "appId": "net.taxiera.mtg-art-picker-select-first",
     "productName": "MTG Art Picker Select First",
     "asar": true,
-    "files": ["electron/main.js", "package.json"],
+    "files": [
+      "electron/main.js",
+      "electron/updater.js",
+      "package.json"
+    ],
     "extraResources": [
-      { "from": "build/backend", "to": "backend" },
+      {
+        "from": "build/backend",
+        "to": "backend"
+      },
       {
         "from": "outputs",
         "to": "initial-data",
-        "filter": ["mtg_art_picker_settings.json"]
+        "filter": [
+          "mtg_art_picker_settings.json"
+        ]
       },
       {
         "from": "outputs/tools/realesrgan-ncnn-vulkan",
@@ -38,13 +48,33 @@
         ]
       }
     ],
-    "directories": { "output": "release" },
-    "win": { "target": ["nsis"], "artifactName": "MTG-Art-Picker-Select-First-Setup-${version}.${ext}" },
+    "directories": {
+      "output": "release"
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "artifactName": "MTG-Art-Picker-Select-First-Setup-${version}.${ext}"
+    },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true
-    }
+    },
+    "publish": [
+      {
+        "repo": "EDPCFill",
+        "releaseType": "release",
+        "provider": "github",
+        "owner": "daugherty325"
+      }
+    ]
+  },
+  "dependencies": {
+    "electron-updater": "6.6.2"
   }
 }
+
+

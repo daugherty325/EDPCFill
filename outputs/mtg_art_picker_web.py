@@ -1,11 +1,14 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import json
 import io
 import os
+import base64
 import shutil
 import sys
+import tempfile
 import threading
+import traceback
 import time
 import urllib.parse
 import webbrowser
@@ -16,6 +19,8 @@ from pathlib import Path
 from uuid import uuid4
 
 import mtg_art_picker as core
+import pokemon_cards
+import riftbound_cards
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -39,7 +44,7 @@ HTML = r"""<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>MTG Scryfall Art Picker</title>
-  <link rel="stylesheet" href="/app.css?v=priority-dropdown16" />
+  <link rel="stylesheet" href="/app.css?v=set-filter17" />
 </head>
 <body>
   <header class="topbar">
@@ -50,8 +55,8 @@ HTML = r"""<!doctype html>
     <div class="actions">
       <button id="fetchButton" class="primary">Fetch arts</button>
       <button id="undoCardDelete" disabled>Undo delete</button>
-      <button id="savePreferencesButton">Save preferences</button>
       <button id="exportButton">Print setup</button>
+      <button id="printListsButton">Print deck lists only</button>
     </div>
   </header>
 
@@ -61,22 +66,9 @@ HTML = r"""<!doctype html>
         <span>Cache folder</span>
         <input id="cacheDir" />
       </label>
-      <div class="profile-field">
-        <span>Saved preference profile</span>
-        <div class="profile-controls">
-          <select id="preferenceProfile" aria-label="Saved preference profile"></select>
-          <button id="newProfile" type="button">New</button>
-          <button id="renameProfile" type="button">Rename</button>
-          <button id="deleteProfile" type="button">Delete</button>
-        </div>
-      </div>
-      <label class="check-field">
-        <input id="useSavedPreferences" type="checkbox" />
-        <span>Use saved preferences</span>
-      </label>
       <label class="check-field">
         <input id="updateScryfallImages" type="checkbox" />
-        <span>Update Scryfall Images</span>
+        <span>Refresh card listings</span>
       </label>
       <label class="check-field">
         <input id="ignoreBasics" type="checkbox" />
@@ -85,31 +77,56 @@ HTML = r"""<!doctype html>
     </section>
 
     <section class="panel ordering-panel">
-      <label>
-        <span>Art order</span>
-        <select id="sortOrder">
-          <option value="oldest">Oldest first</option>
-          <option value="newest">Newest first</option>
-        </select>
-      </label>
+      <div class="art-filter-controls">
+        <label>
+          <span>Art order</span>
+          <select id="sortOrder">
+            <option value="oldest">Oldest first</option>
+            <option value="newest">Newest first</option>
+          </select>
+        </label>
+        <label class="check-field compact foil-filter">
+          <input id="hideFoilOnly" type="checkbox" />
+          <span>Hide foil-only printings</span>
+        </label>
+        <label class="check-field compact">
+          <input id="highlightDoubleSided" type="checkbox" />
+          <span>Highlight double-sided cards</span>
+        </label>
+      </div>
       <details class="preference-editor">
         <summary>
           <span>Priority order</span>
-          <small>Open to reorder or hide art categories</small>
+          <small id="categoryPrioritySummary">Open to reorder or hide art categories</small>
         </summary>
         <div class="preference-editor-body">
-          <p>Enabled categories override art order. Art order is applied within each category.</p>
+          <label class="check-field compact priority-sort-toggle">
+            <input id="useCategoryPriority" type="checkbox" />
+            <span>Sort by category priority</span>
+          </label>
+          <p>Disabled categories are hidden unless a line requests that exact printing. Turn sorting off to use only the Oldest/Newest order.</p>
           <div class="preference-heading" aria-hidden="true">
             <span>Enabled</span><span>Category</span><span>Drag</span>
           </div>
           <div id="preferenceCategories" class="preference-categories"></div>
         </div>
       </details>
+      <details class="preference-editor set-filter-editor">
+        <summary>
+          <span>Excluded sets</span>
+          <small id="excludedSetsSummary">No sets excluded</small>
+        </summary>
+        <div class="preference-editor-body">
+          <p>Checked sets are hidden the next time you fetch arts.</p>
+          <input id="setFilterSearch" type="search" placeholder="Search by set name or code" aria-label="Search sets" />
+          <div id="excludedSets" class="excluded-sets"></div>
+        </div>
+      </details>
     </section>
 
     <section class="panel deck-panel">
       <label>
-        <span>Decklist</span>
+        <span>Card game</span><select id="cardGame"><option value="mtg">Magic: The Gathering</option><option value="pokemon">Pokémon</option><option value="riftbound">Riftbound</option></select><span id="gameHelp">Enter card names with quantities.</span><span>Decklist</span>
         <textarea id="deckText" spellcheck="false"></textarea>
       </label>
       <div class="progress-row">
@@ -122,6 +139,7 @@ HTML = r"""<!doctype html>
     <section id="grid" class="grid"></section>
   </main>
 
+  <input id="customArtFiles" type="file" accept="image/*" multiple hidden />
   <div id="toast" class="toast" hidden></div>
   <div id="operationProgress" class="operation-progress" hidden aria-live="polite">
     <div class="operation-progress-card">
@@ -133,27 +151,6 @@ HTML = r"""<!doctype html>
       <p id="operationStatus">Starting...</p>
     </div>
   </div>
-  <div id="profileModal" class="modal" hidden>
-    <div class="modal-panel profile-modal-panel" role="dialog" aria-modal="true" aria-labelledby="profileModalTitle">
-      <div class="modal-head">
-        <div>
-          <h2 id="profileModalTitle">Preference profile</h2>
-          <p id="profileModalMessage"></p>
-        </div>
-        <button id="profileModalClose" class="icon-button" aria-label="Close profile dialog">X</button>
-      </div>
-      <div class="profile-modal-body">
-        <label id="profileNameField">
-          <span>Profile name</span>
-          <input id="profileNameInput" maxlength="80" autocomplete="off" />
-        </label>
-        <div class="profile-modal-actions">
-          <button id="profileModalCancel" type="button">Cancel</button>
-          <button id="profileModalConfirm" class="primary" type="button">Save</button>
-        </div>
-      </div>
-    </div>
-  </div>
   <div id="artModal" class="modal" hidden>
     <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
       <div class="modal-head">
@@ -163,7 +160,22 @@ HTML = r"""<!doctype html>
         </div>
         <button id="modalClose" class="icon-button" aria-label="Close">X</button>
       </div>
+      <div id="modalGameplay"></div>
       <div id="modalThumbs" class="modal-thumbs"></div>
+    </div>
+  </div>
+  <div id="listsModal" class="modal" hidden>
+    <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="listsTitle">
+      <div class="modal-head"><h2 id="listsTitle">Print deck lists only</h2><button id="listsClose" aria-label="Close deck lists">X</button></div>
+      <p>Print text decklist cards without fetching artwork. Add each deck separately or import several text files.</p>
+      <label><span>Deck name</span><input id="standaloneListTitle" maxlength="60" placeholder="Decklist" /></label>
+      <label><span>Decklist</span><textarea id="standaloneListText" spellcheck="false"></textarea></label>
+      <button id="queueList">Add deck to print queue</button>
+      <button id="importLists">Import text files</button>
+      <input id="listFiles" type="file" accept=".txt,.dek,.dec,text/plain" multiple hidden />
+      <ul id="listQueue"></ul>
+      <p id="listError" role="status"></p>
+      <button id="previewLists" class="primary" disabled>Preview queued lists</button>
     </div>
   </div>
   <div id="printModal" class="modal" hidden>
@@ -187,6 +199,12 @@ HTML = r"""<!doctype html>
           <label><span>Bleed edge (mm)</span><input id="bleed" type="number" min="0" max="10" step="0.1" value="1.5" /></label>
           <label class="check-field compact"><input id="cutLines" type="checkbox" checked /><span>Draw cut lines</span></label>
           <label><span>Cut-line width (mm)</span><input id="guideWidth" type="number" min="0.05" max="2" step="0.05" value="0.3" /></label>
+          <label><span>List-card title</span><input id="listCardTitle" value="Decklist" maxlength="80" /></label>
+          <label class="check-field compact"><input id="addDecklistCard" type="checkbox" /><span>Add decklist card(s)</span></label>
+          <label class="check-field compact"><input id="addSideboardCard" type="checkbox" /><span>Add sideboard card(s)</span></label>
+          <input id="printImageFiles" type="file" accept="image/*" multiple hidden />
+          <button id="addPrintImages" type="button">Add image files</button>
+          <button id="appendPrintLists" type="button">Add decklists to this print</button>
           <button id="undoPrintEdit" type="button" disabled>Undo last card change</button>
           <button id="downloadPdf" class="primary">Download printable PDF</button>
           <div id="pdfProgress" class="pdf-progress" hidden aria-live="polite">
@@ -199,7 +217,7 @@ HTML = r"""<!doctype html>
       </div>
     </div>
   </div>
-  <script src="/app.js?v=priority-dropdown16"></script>
+  <script src="/app.js?v=set-filter17"></script>
 </body>
 </html>
 """
@@ -213,7 +231,7 @@ if SELECT_FIRST_MODE:
             "Browse first; only your selected printings are downloaded and AI-upscaled.",
         )
         .replace(">Fetch arts</button>", ">Find arts</button>")
-        .replace(">Update Scryfall Images</span>", ">Update Scryfall print listings</span>")
+        .replace(">Refresh card listings</span>", ">Refresh card listings</span>")
     )
 
 
@@ -276,27 +294,15 @@ main {
 
 .setup {
   display: grid;
-  grid-template-columns: minmax(280px, 2fr) minmax(430px, 3fr) repeat(3, minmax(145px, 1fr));
+  grid-template-columns: minmax(280px, 2fr) repeat(2, minmax(145px, 1fr));
   gap: 12px;
 }
 
-label span,
-.profile-field > span {
+label span {
   display: block;
   margin: 0 0 6px;
   color: var(--muted);
   font-size: 13px;
-}
-
-.profile-controls {
-  display: grid;
-  grid-template-columns: minmax(140px, 1fr) repeat(3, auto);
-  gap: 6px;
-}
-
-.profile-controls button {
-  min-height: 36px;
-  padding-inline: 10px;
 }
 
 .check-field {
@@ -348,9 +354,30 @@ textarea {
 
 .ordering-panel {
   display: grid;
-  grid-template-columns: minmax(160px, 220px) minmax(440px, 1fr);
+  grid-template-columns: minmax(160px, 220px) minmax(360px, 1fr) minmax(300px, 0.85fr);
   gap: 20px;
   align-items: start;
+}
+
+.art-filter-controls {
+  display: grid;
+  gap: 12px;
+}
+
+.priority-sort-toggle {
+  min-height: 36px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-2);
+}
+
+.foil-filter {
+  min-height: 36px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #17212a;
 }
 
 .preference-editor {
@@ -428,6 +455,45 @@ textarea {
 .preference-categories {
   display: grid;
   gap: 5px;
+}
+
+.excluded-sets {
+  display: grid;
+  gap: 5px;
+  max-height: 330px;
+  overflow-y: auto;
+  padding-right: 3px;
+}
+
+.excluded-set-row {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  min-height: 40px;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-2);
+  cursor: pointer;
+}
+
+.excluded-set-row input {
+  width: 17px;
+  height: 17px;
+  margin: 0;
+}
+
+.excluded-set-code {
+  color: var(--accent);
+  font: 700 12px Consolas, "Courier New", monospace;
+}
+
+.excluded-sets-empty {
+  padding: 10px;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
 }
 
 .preference-row {
@@ -551,6 +617,8 @@ progress { width: 100%; height: 14px; accent-color: var(--accent); }
 }
 
 .card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 540px;
   background: var(--panel-2);
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -560,17 +628,58 @@ progress { width: 100%; height: 14px; accent-color: var(--accent); }
   min-height: 520px;
 }
 
+.grid.highlight-double-sided .card[data-double-sided="true"] {
+  border-color: #ffc857;
+  box-shadow: 0 0 0 2px #ffc857;
+}
+.double-sided-badge { display: none; }
+.grid.highlight-double-sided .double-sided-badge {
+  display: block;
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 1;
+  padding: 3px 7px;
+  border-radius: 4px;
+  background: #ffc857;
+  color: #17120a;
+  font-size: 11px;
+  white-space: nowrap;
+}
 .card-head {
+  position: relative;
+  flex: 0 0 58px;
+  height: 58px;
   min-height: 58px;
-  padding: 10px;
+  padding: 10px 48px;
   display: flex;
   align-items: center;
   justify-content: center;
   text-align: center;
   font-weight: 800;
+  gap: 6px;
+}
+
+.card-name {
+  min-width: 0;
+  width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.add-card-entry {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  font-size: 22px;
 }
 
 .image-wrap {
+  position: relative;
   height: 344px;
   background: #0b1117;
   display: grid;
@@ -610,6 +719,11 @@ progress { width: 100%; height: 14px; accent-color: var(--accent); }
   text-align: center;
 }
 
+.gameplay-controls { display: grid; gap: 8px; padding: 12px; border-bottom: 1px solid var(--line); }
+.gameplay-controls select { width: 100%; min-width: 0; }
+.gameplay-controls .check-field { display: flex; align-items: center; gap: 8px; }
+.gameplay-controls small { color: var(--muted); }
+.gameplay-details { white-space: pre-wrap; font-size: 13px; line-height: 1.5; }
 .card-actions {
   margin-top: auto;
   padding: 10px;
@@ -681,6 +795,12 @@ progress { width: 100%; height: 14px; accent-color: var(--accent); }
 }
 
 .modal[hidden] { display: none; }
+.print-controls label[hidden], .print-controls button[hidden] { display: none; }
+#listsModal .modal-panel { width: min(760px, calc(100vw - 40px)); padding: 20px; }
+#listsModal label { margin-bottom: 14px; }
+#standaloneListText { min-height: 180px; }
+#listQueue { padding-left: 24px; }
+#listQueue li { margin: 8px 0; }
 
 .modal-panel {
   width: min(1760px, calc(100vw - 40px));
@@ -692,22 +812,6 @@ progress { width: 100%; height: 14px; accent-color: var(--accent); }
   border-radius: 8px;
   background: var(--panel);
   box-shadow: 0 22px 70px rgba(0, 0, 0, 0.55);
-}
-
-.profile-modal-panel {
-  width: min(520px, calc(100vw - 40px));
-}
-
-.profile-modal-body {
-  display: grid;
-  gap: 18px;
-  padding: 16px;
-}
-
-.profile-modal-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
 }
 
 .modal-head {
@@ -745,6 +849,8 @@ progress { width: 100%; height: 14px; accent-color: var(--accent); }
 }
 
 .modal-thumb {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 350px;
   min-width: 0;
   align-self: start;
   display: flex;
@@ -936,8 +1042,19 @@ progress { width: 100%; height: 14px; accent-color: var(--accent); }
 }
 .print-quality-badge.upscaled { background: #62e6c5; }
 .print-quality-badge.original { background: #ffc966; }
-.print-card.refining { opacity: 0.92; }
-.print-card.ready { opacity: 1; }
+.print-quality-badge.custom { background: #8fd3ff; }
+.print-list-card {
+  width: 100%; height: 100%; box-sizing: border-box; padding: 7% 6%; overflow: hidden;
+  color: #000; background: #fff; font-family: Arial, sans-serif; font-weight: 400; line-height: 1.18;
+}
+.print-list-card h3 {
+  margin: 0 0 4%; overflow: hidden; color: #000;
+  font-family: Arial, sans-serif; font-weight: 700; line-height: 1.05; text-align: center;
+}
+.print-list-entries { column-gap: 7%; }
+.print-list-entry { break-inside: avoid; overflow-wrap: anywhere; }
+.print-cell:has(.print-list-card) .print-card-actions { top: auto; bottom: 8px; }
+.print-quality-badge.list { background: #d9c99f; }
 .print-page-number {
   position: absolute;
   right: 5px;
@@ -984,21 +1101,31 @@ JS = r"""const state = {
   modal: null,
   previewRenderId: 0,
   printCards: [],
+  standaloneDecks: [],
+  listsOnly: false,
   printHistory: [],
+  deckSections: { mainboard: [], sideboard: [], maybeboard: [] },
   cardHistory: [],
   pollFailures: 0,
   preferenceCategories: [],
-  profileDialogMode: null,
+  useCategoryPriority: true,
+  excludedSetCodes: [],
+  availableSets: [{ code: "lea", name: "Limited Edition Alpha" }],
   draggedCategoryKey: null,
+  customArtSlotIndex: null,
 };
 
 let previewRenderTimer = null;
 let categorySaveTimer = null;
+let setFilterSaveTimer = null;
 
 const CATEGORY_LABELS = {
   custom_art: "Custom art",
+  non_paper: "Non-paper",
+  memorabilia: "Memorabilia",
   borderless: "Borderless",
   extended_art: "Extended art",
+  white_border: "White border",
   old_border: "Old border",
   new_border: "New border",
   foreign: "Foreign",
@@ -1009,32 +1136,26 @@ const CATEGORY_LABELS = {
 const els = {
   status: document.querySelector("#status"),
   cacheDir: document.querySelector("#cacheDir"),
-  preferenceProfile: document.querySelector("#preferenceProfile"),
-  useSavedPreferences: document.querySelector("#useSavedPreferences"),
-  newProfile: document.querySelector("#newProfile"),
-  renameProfile: document.querySelector("#renameProfile"),
-  deleteProfile: document.querySelector("#deleteProfile"),
-  profileModal: document.querySelector("#profileModal"),
-  profileModalTitle: document.querySelector("#profileModalTitle"),
-  profileModalMessage: document.querySelector("#profileModalMessage"),
-  profileModalClose: document.querySelector("#profileModalClose"),
-  profileModalCancel: document.querySelector("#profileModalCancel"),
-  profileModalConfirm: document.querySelector("#profileModalConfirm"),
-  profileNameField: document.querySelector("#profileNameField"),
-  profileNameInput: document.querySelector("#profileNameInput"),
   updateScryfallImages: document.querySelector("#updateScryfallImages"),
   ignoreBasics: document.querySelector("#ignoreBasics"),
+  highlightDoubleSided: document.querySelector("#highlightDoubleSided"),
   sortOrder: document.querySelector("#sortOrder"),
+  useCategoryPriority: document.querySelector("#useCategoryPriority"),
+  categoryPrioritySummary: document.querySelector("#categoryPrioritySummary"),
+  hideFoilOnly: document.querySelector("#hideFoilOnly"),
   preferenceCategories: document.querySelector("#preferenceCategories"),
+  excludedSetsSummary: document.querySelector("#excludedSetsSummary"),
+  setFilterSearch: document.querySelector("#setFilterSearch"),
+  excludedSets: document.querySelector("#excludedSets"),
   deckText: document.querySelector("#deckText"),
   progress: document.querySelector("#progress"),
   progressText: document.querySelector("#progressText"),
   activityLog: document.querySelector("#activityLog"),
   grid: document.querySelector("#grid"),
+  customArtFiles: document.querySelector("#customArtFiles"),
   fetchButton: document.querySelector("#fetchButton"),
   undoCardDelete: document.querySelector("#undoCardDelete"),
   exportButton: document.querySelector("#exportButton"),
-  savePreferencesButton: document.querySelector("#savePreferencesButton"),
   toast: document.querySelector("#toast"),
   artModal: document.querySelector("#artModal"),
   modalTitle: document.querySelector("#modalTitle"),
@@ -1053,6 +1174,11 @@ const els = {
   bleed: document.querySelector("#bleed"),
   cutLines: document.querySelector("#cutLines"),
   guideWidth: document.querySelector("#guideWidth"),
+  listCardTitle: document.querySelector("#listCardTitle"),
+  addDecklistCard: document.querySelector("#addDecklistCard"),
+  addSideboardCard: document.querySelector("#addSideboardCard"),
+  printImageFiles: document.querySelector("#printImageFiles"),
+  addPrintImages: document.querySelector("#addPrintImages"),
   undoPrintEdit: document.querySelector("#undoPrintEdit"),
   downloadPdf: document.querySelector("#downloadPdf"),
   pdfProgress: document.querySelector("#pdfProgress"),
@@ -1103,111 +1229,123 @@ function setBusy(busy) {
   state.busy = busy;
   els.fetchButton.disabled = busy;
   els.undoCardDelete.disabled = busy || !state.cardHistory.length;
-  els.exportButton.disabled = busy || !state.slots.length;
-  els.savePreferencesButton.disabled = busy || !state.slots.length;
-  els.preferenceProfile.disabled = busy;
-  els.useSavedPreferences.disabled = busy;
-  els.newProfile.disabled = busy;
-  els.renameProfile.disabled = busy;
-  els.deleteProfile.disabled = busy || els.preferenceProfile.options.length <= 1;
+  els.exportButton.disabled = busy;
   els.updateScryfallImages.disabled = busy;
+  document.querySelector("#cardGame").disabled = busy;
+  document.querySelectorAll(".gameplay-controls select, .gameplay-controls input").forEach(control => {
+    control.disabled = busy;
+  });
   els.ignoreBasics.disabled = busy;
+  els.hideFoilOnly.disabled = busy;
   els.preferenceCategories.querySelectorAll("input, button").forEach(control => {
     control.disabled = busy;
   });
   els.preferenceCategories.querySelectorAll(".drag-handle").forEach(handle => {
-    handle.draggable = !busy;
-    handle.setAttribute("aria-disabled", busy ? "true" : "false");
+    const dragEnabled = !busy && state.useCategoryPriority;
+    handle.draggable = dragEnabled;
+    handle.setAttribute("aria-disabled", dragEnabled ? "false" : "true");
+  });
+  els.useCategoryPriority.disabled = busy;
+  els.setFilterSearch.disabled = busy;
+  els.excludedSets.querySelectorAll("input").forEach(control => {
+    control.disabled = busy;
+  });
+  els.grid.querySelectorAll(".custom-art-button, .add-card-entry").forEach(control => {
+    control.disabled = busy;
   });
 }
 
 async function loadSettings() {
   const data = await api("/api/settings");
   els.cacheDir.value = data.settings.cache_dir;
-  els.useSavedPreferences.checked = Boolean(data.settings.use_saved_preferences);
-  renderProfileOptions(data.settings.preference_profiles, data.settings.preference_profile);
   els.updateScryfallImages.checked = Boolean(data.settings.update_scryfall_images);
   els.ignoreBasics.checked = Boolean(data.settings.ignore_basics);
+  els.hideFoilOnly.checked = Boolean(data.settings.hide_foil_only);
+  els.highlightDoubleSided.checked = Boolean(data.settings.highlight_double_sided);
+  updateDoubleSidedHighlight();
   state.preferenceCategories = data.settings.art_preference_categories || [];
+  state.useCategoryPriority = data.settings.use_category_priority !== false;
+  els.useCategoryPriority.checked = state.useCategoryPriority;
+  state.excludedSetCodes = data.settings.excluded_set_codes || [];
+  mergeAvailableSets(data.settings.available_sets || []);
   renderPreferenceCategories();
+  renderExcludedSets();
 }
 
-function renderProfileOptions(profiles, activeProfile) {
-  els.preferenceProfile.innerHTML = "";
-  (profiles || []).forEach(profile => {
-    const option = document.createElement("option");
-    option.value = profile;
-    option.textContent = profile;
-    option.selected = profile === activeProfile;
-    els.preferenceProfile.append(option);
+function mergeAvailableSets(sets) {
+  const byCode = new Map(state.availableSets.map(item => [String(item.code || "").toLowerCase(), item]));
+  (sets || []).forEach(item => {
+    const code = String(item.code || "").toLowerCase();
+    if (!code) return;
+    byCode.set(code, { code, name: String(item.name || code.toUpperCase()) });
   });
-  els.deleteProfile.disabled = state.busy || els.preferenceProfile.options.length <= 1;
-}
-
-async function updatePreferenceProfiles(action, extra = {}) {
-  const data = await api("/api/preference-profiles", {
-    method: "POST",
-    body: JSON.stringify({
-      action,
-      profile: els.preferenceProfile.value,
-      enabled: els.useSavedPreferences.checked,
-      ...extra,
-    }),
+  state.excludedSetCodes.forEach(code => {
+    const normalized = String(code).toLowerCase();
+    if (normalized && !byCode.has(normalized)) byCode.set(normalized, { code: normalized, name: normalized.toUpperCase() });
   });
-  els.useSavedPreferences.checked = Boolean(data.use_saved_preferences);
-  renderProfileOptions(data.preference_profiles, data.preference_profile);
-  return data;
+  state.availableSets = [...byCode.values()].sort((left, right) =>
+    left.name.localeCompare(right.name) || left.code.localeCompare(right.code)
+  );
 }
 
-function openProfileDialog(mode) {
-  state.profileDialogMode = mode;
-  const current = els.preferenceProfile.value;
-  const deleting = mode === "delete";
-  els.profileModalTitle.textContent = mode === "create"
-    ? "Create preference profile"
-    : mode === "rename"
-      ? "Rename preference profile"
-      : "Delete preference profile";
-  els.profileModalMessage.textContent = deleting
-    ? `This permanently deletes “${current}” and all saved card choices in it.`
-    : mode === "create"
-      ? "The new profile starts empty. Save card choices into it with Save preferences."
-      : `Enter a new name for “${current}”.`;
-  els.profileNameField.hidden = deleting;
-  els.profileNameInput.value = mode === "rename" ? current : "";
-  els.profileModalConfirm.textContent = deleting ? "Delete profile" : mode === "create" ? "Create profile" : "Rename profile";
-  els.profileModalConfirm.classList.toggle("danger", deleting);
-  els.profileModalConfirm.classList.toggle("primary", !deleting);
-  els.profileModal.hidden = false;
-  if (!deleting) {
-    els.profileNameInput.focus();
-    els.profileNameInput.select();
+function renderExcludedSets() {
+  const query = els.setFilterSearch.value.trim().toLowerCase();
+  const excluded = new Set(state.excludedSetCodes.map(code => String(code).toLowerCase()));
+  const visible = state.availableSets.filter(item =>
+    !query || item.name.toLowerCase().includes(query) || item.code.toLowerCase().includes(query)
+  );
+  els.excludedSets.innerHTML = "";
+  visible.forEach(item => {
+    const label = document.createElement("label");
+    label.className = "excluded-set-row";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = excluded.has(item.code);
+    checkbox.disabled = state.busy;
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) excluded.add(item.code);
+      else excluded.delete(item.code);
+      state.excludedSetCodes = [...excluded].sort();
+      renderExcludedSets();
+      scheduleSetFilterSave();
+      if (state.slots.length) toast("Set filter saved. Fetch arts again to apply it.");
+    });
+    const name = document.createElement("span");
+    name.textContent = item.name;
+    const code = document.createElement("span");
+    code.className = "excluded-set-code";
+    code.textContent = item.code.toUpperCase();
+    label.append(checkbox, name, code);
+    els.excludedSets.append(label);
+  });
+  if (!visible.length) {
+    const empty = document.createElement("div");
+    empty.className = "excluded-sets-empty";
+    empty.textContent = state.availableSets.length ? "No matching sets." : "Fetch arts to discover sets.";
+    els.excludedSets.append(empty);
   }
+  const count = excluded.size;
+  els.excludedSetsSummary.textContent = count ? `${count} set${count === 1 ? "" : "s"} excluded` : "No sets excluded";
 }
 
-function closeProfileDialog() {
-  state.profileDialogMode = null;
-  els.profileModal.hidden = true;
-}
-
-async function submitProfileDialog() {
-  const mode = state.profileDialogMode;
-  if (!mode) return;
-  const current = els.preferenceProfile.value;
-  const name = els.profileNameInput.value.trim();
-  if (mode !== "delete" && !name) {
-    toast("Enter a profile name.");
-    return;
-  }
-  try {
-    const data = await updatePreferenceProfiles(mode, mode === "delete" ? {} : { name });
-    closeProfileDialog();
-    if (mode === "create") toast(`Created preference profile “${data.preference_profile}”.`);
-    else if (mode === "rename") toast(`Renamed preference profile to “${data.preference_profile}”.`);
-    else toast(`Deleted “${current}”. Active profile: “${data.preference_profile}”.`);
-  } catch (error) {
-    toast(error.message);
-  }
+function scheduleSetFilterSave() {
+  clearTimeout(setFilterSaveTimer);
+  setFilterSaveTimer = setTimeout(async () => {
+    try {
+      const data = await api("/api/set-filters", {
+        method: "POST",
+        body: JSON.stringify({
+          excluded_set_codes: state.excludedSetCodes,
+          hide_foil_only: els.hideFoilOnly.checked,
+          highlight_double_sided: els.highlightDoubleSided.checked,
+        }),
+      });
+      state.excludedSetCodes = data.excluded_set_codes || [];
+      els.hideFoilOnly.checked = Boolean(data.hide_foil_only);
+    } catch (error) {
+      toast(`Could not save set filters: ${error.message}`);
+    }
+  }, 250);
 }
 
 function clearDropIndicators() {
@@ -1218,6 +1356,9 @@ function clearDropIndicators() {
 
 function renderPreferenceCategories() {
   els.preferenceCategories.innerHTML = "";
+  els.categoryPrioritySummary.textContent = state.useCategoryPriority
+    ? "Reorder or hide art categories"
+    : "Filtering only — priority sorting off";
   state.preferenceCategories.forEach(category => {
     const row = document.createElement("div");
     row.className = `preference-row${category.enabled ? "" : " is-disabled"}`;
@@ -1229,7 +1370,7 @@ function renderPreferenceCategories() {
       </label>
       <span class="category-name">${escapeHtml(CATEGORY_LABELS[category.key] || category.key)}</span>
       <span class="category-drag">
-        <span class="drag-handle" draggable="${state.busy ? "false" : "true"}" role="button" tabindex="0" aria-label="Drag ${escapeHtml(CATEGORY_LABELS[category.key] || category.key)}" title="Drag to reorder">⠿</span>
+        <span class="drag-handle" draggable="${!state.busy && state.useCategoryPriority ? "true" : "false"}" role="button" tabindex="0" aria-disabled="${!state.busy && state.useCategoryPriority ? "false" : "true"}" aria-label="Drag ${escapeHtml(CATEGORY_LABELS[category.key] || category.key)}" title="Drag to reorder">⠿</span>
       </span>`;
     const toggle = row.querySelector("input");
     const handle = row.querySelector(".drag-handle");
@@ -1302,7 +1443,10 @@ function scheduleCategorySave() {
     try {
       await api("/api/category-preferences", {
         method: "POST",
-        body: JSON.stringify({ art_preference_categories: state.preferenceCategories }),
+        body: JSON.stringify({
+          art_preference_categories: state.preferenceCategories,
+          use_category_priority: state.useCategoryPriority,
+        }),
       });
     } catch (error) {
       toast(`Could not save category preferences: ${error.message}`);
@@ -1325,12 +1469,15 @@ async function fetchArts() {
       method: "POST",
       body: JSON.stringify({
         deck_text: els.deckText.value,
+        game: document.querySelector("#cardGame").value,
         cache_dir: els.cacheDir.value,
-        use_saved_preferences: els.useSavedPreferences.checked,
-        preference_profile: els.preferenceProfile.value,
         update_scryfall_images: els.updateScryfallImages.checked,
         art_preference_categories: state.preferenceCategories,
+        use_category_priority: state.useCategoryPriority,
+        excluded_set_codes: state.excludedSetCodes,
+        hide_foil_only: els.hideFoilOnly.checked,
         ignore_basics: els.ignoreBasics.checked,
+        highlight_double_sided: els.highlightDoubleSided.checked,
         sort_order: els.sortOrder.value,
       }),
     });
@@ -1355,6 +1502,9 @@ async function pollJob() {
     renderActivity(data.log || [data.status]);
     if (data.state === "done") {
       state.slots = data.slots;
+      state.deckSections = data.deck_sections || { mainboard: [], sideboard: [], maybeboard: [] };
+      if (data.game === "mtg") mergeAvailableSets(data.available_sets || []);
+      renderExcludedSets();
       render();
       setBusy(false);
       toast(`Found ${data.total_options} art option(s).`);
@@ -1391,31 +1541,152 @@ function render() {
   els.grid.appendChild(fragment);
 }
 
+function renderSlot(slotIndex) {
+  const card = els.grid.children[slotIndex];
+  const slot = state.slots[slotIndex];
+  if (card && slot) card.replaceWith(renderCard(slot, slotIndex));
+}
+
+function visibleArtIndices(slot) {
+  return slot.options.map((_, index) => index).filter(index =>
+    !slot.gameplay_groups || slot.all_gameplay ||
+    (slot.gameplay_group && slot.options[index].gameplay_id === slot.gameplay_group));
+}
+
+function updateGameplaySelection(slot) {
+  const indices = visibleArtIndices(slot);
+  if (!indices.includes(slot.current_index)) {
+    slot.current_index = indices.find(index => slot.options[index].selected) ?? indices[0] ?? -1;
+  }
+}
+
+function gameplayControls(slot, slotIndex) {
+  const controls = document.createElement("div");
+  controls.className = "gameplay-controls";
+  const label = document.createElement("label");
+  const title = document.createElement("span");
+  title.textContent = "Gameplay version";
+  const select = document.createElement("select");
+  select.setAttribute("aria-label", `Gameplay version for ${slot.name}`);
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = "Choose a gameplay version…";
+  select.appendChild(placeholder);
+  slot.gameplay_groups.forEach(group => {
+    const option = document.createElement("option");
+    option.value = group.id;
+    option.textContent = `${group.label} (${group.count} art${group.count === 1 ? "" : "s"})`;
+    select.appendChild(option);
+  });
+  select.value = slot.gameplay_group || "";
+  select.disabled = state.busy;
+  select.addEventListener("change", () => {
+    slot.gameplay_group = select.value || null;
+    slot.all_gameplay = false;
+    updateGameplaySelection(slot);
+    renderSlot(slotIndex);
+    if (state.modal) renderModal();
+  });
+  label.append(title, select);
+  const toggleLabel = document.createElement("label");
+  toggleLabel.className = "check-field";
+  const toggle = document.createElement("input");
+  toggle.type = "checkbox";
+  toggle.checked = Boolean(slot.all_gameplay);
+  toggle.disabled = state.busy;
+  const toggleText = document.createElement("span");
+  toggleText.textContent = "All same-name cards";
+  toggle.addEventListener("change", () => {
+    slot.all_gameplay = toggle.checked;
+    updateGameplaySelection(slot);
+    renderSlot(slotIndex);
+    if (state.modal) renderModal();
+  });
+  toggleLabel.append(toggle, toggleText);
+  const hint = document.createElement("small");
+  hint.textContent = slot.all_gameplay ? "Showing all gameplay versions."
+    : slot.gameplay_group ? "Same gameplay only — artwork and rarity can vary."
+    : "Choose a version to browse its matching artwork.";
+  controls.append(label, toggleLabel, hint);
+  const chosenGroup = slot.gameplay_groups.find(group => group.id === slot.gameplay_group);
+  if (chosenGroup?.details) {
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.textContent = "Gameplay details";
+    const text = document.createElement("div");
+    text.className = "gameplay-details";
+    text.textContent = chosenGroup.details;
+    details.append(summary, text);
+    controls.appendChild(details);
+  }
+  return controls;
+}
+
 function renderCard(slot, slotIndex) {
   const card = document.createElement("article");
   card.className = "card";
+  card.dataset.doubleSided = String(Boolean(slot.is_double_sided || slot.options.some(option => option.is_double_sided)));
 
   const title = document.createElement("div");
   title.className = "card-head";
-  title.textContent = `${slot.quantity}x ${slot.name}`;
+  const name = document.createElement("span");
+  name.className = "card-name";
+  name.textContent = `${slot.quantity}x ${slot.name}`;
+  name.title = name.textContent;
+  title.appendChild(name);
+  const addEntry = document.createElement("button");
+  addEntry.type = "button";
+  addEntry.className = "add-card-entry";
+  addEntry.textContent = "+";
+  addEntry.title = `Add one more ${slot.name} with its own art selection`;
+  addEntry.setAttribute("aria-label", `Add another entry for ${slot.name}`);
+  addEntry.disabled = state.busy;
+  addEntry.addEventListener("click", () => addCardEntry(slotIndex));
+  title.appendChild(addEntry);
   card.appendChild(title);
+  if (slot.gameplay_groups) card.appendChild(gameplayControls(slot, slotIndex));
 
   const imageWrap = document.createElement("div");
   imageWrap.className = "image-wrap";
+  if (card.dataset.doubleSided === "true") {
+    const badge = document.createElement("span");
+    badge.className = "double-sided-badge";
+    badge.textContent = "2 sides";
+    imageWrap.appendChild(badge);
+  }
+
   const current = slot.options[slot.current_index] || null;
   if (current) {
     const img = document.createElement("img");
     img.loading = "lazy";
     img.decoding = "async";
-    img.src = current.image_url;
+    img.src = current.thumbnail_url || current.image_url;
     img.alt = current.display_name;
     img.title = "Click to browse all arts";
+    img.addEventListener("error", () => {
+      img.hidden = true;
+      const missing = document.createElement("div");
+      missing.className = "missing";
+      missing.textContent = "Image could not load. Choose another art or add custom art. Printing needs a downloadable image.";
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = "Retry image";
+      retry.addEventListener("click", () => {
+        missing.remove();
+        img.hidden = false;
+        const url = new URL(current.thumbnail_url || current.image_url, window.location.href);
+        url.searchParams.set("retry", Date.now());
+        img.src = url.href;
+      });
+      missing.appendChild(retry);
+      imageWrap.appendChild(missing);
+    });
     img.addEventListener("click", () => openArtModal(slotIndex));
     imageWrap.appendChild(img);
   } else {
     const missing = document.createElement("div");
     missing.className = "missing";
-    missing.textContent = "No Scryfall art found";
+    missing.textContent = slot.gameplay_groups?.length ? "Choose a gameplay version above" : "No card image found";
     imageWrap.appendChild(missing);
   }
   card.appendChild(imageWrap);
@@ -1424,14 +1695,20 @@ function renderCard(slot, slotIndex) {
   meta.className = "meta";
   meta.innerHTML = current
     ? `<strong>${escapeHtml(current.display_name)}</strong><br>${escapeHtml(current.label)}`
-    : "Try a more exact card name.";
+    : slot.gameplay_groups?.length ? "Choose a version to see its artwork." : "Try a more exact card name.";
   card.appendChild(meta);
 
   const warning = document.createElement("div");
   warning.className = "warning";
-  if (slot.requested_printing_missing) {
-    warning.textContent = `Requested ${slot.requested_set_code.toUpperCase()} #${slot.requested_collector_number} was not found. Choose any available art.`;
+  const warningMessages = [];
+  if (slot.filters_bypassed) {
+    warningMessages.push("No printings matched your filters, so all printings are shown for this card.");
   }
+  if (slot.requested_printing_missing) {
+    warningMessages.push(`Requested ${slot.requested_set_code.toUpperCase()} #${slot.requested_collector_number} image was not found.`);
+  }
+  if (slot.gameplay_warning) warningMessages.push(slot.gameplay_warning);
+  warning.textContent = warningMessages.join(" ");
   card.appendChild(warning);
 
   const actions = document.createElement("div");
@@ -1443,10 +1720,11 @@ function renderCard(slot, slotIndex) {
   prev.textContent = "<";
   const counter = document.createElement("div");
   counter.className = "counter";
-  counter.textContent = current ? `${slot.current_index + 1} / ${slot.options.length}` : "0 / 0";
+  const indices = visibleArtIndices(slot);
+  counter.textContent = current ? `${indices.indexOf(slot.current_index) + 1} / ${indices.length}` : "0 / 0";
   const next = document.createElement("button");
   next.textContent = ">";
-  prev.disabled = next.disabled = slot.options.length < 2;
+  prev.disabled = next.disabled = indices.length < 2;
   prev.addEventListener("click", () => move(slotIndex, -1));
   next.addEventListener("click", () => move(slotIndex, 1));
   nav.append(prev, counter, next);
@@ -1459,10 +1737,32 @@ function renderCard(slot, slotIndex) {
   remove.title = `Remove ${slot.name} from the art picker`;
   remove.setAttribute("aria-label", `Delete ${slot.name}`);
   remove.addEventListener("click", () => deleteCard(slotIndex));
+  const addCustomArt = document.createElement("button");
+  addCustomArt.type = "button";
+  addCustomArt.className = "custom-art-button";
+  addCustomArt.textContent = "Add custom art";
+  addCustomArt.title = `Import custom art for ${slot.name}`;
+  addCustomArt.disabled = state.busy;
+  addCustomArt.addEventListener("click", () => {
+    state.customArtSlotIndex = slotIndex;
+    els.customArtFiles.click();
+  });
+  actions.appendChild(addCustomArt);
   actions.appendChild(remove);
 
   card.appendChild(actions);
   return card;
+}
+
+function addCardEntry(slotIndex) {
+  const slot = state.slots[slotIndex];
+  if (!slot || state.busy) return;
+  const added = JSON.parse(JSON.stringify(slot));
+  added.quantity = 1;
+  state.slots.splice(slotIndex + 1, 0, added);
+  if (state.modal) closeArtModal();
+  render();
+  toast(`Added 1x ${slot.name}. Click its image to choose a different art.`);
 }
 
 function deleteCard(slotIndex) {
@@ -1488,9 +1788,11 @@ function undoCardDelete() {
 
 function move(slotIndex, direction) {
   const slot = state.slots[slotIndex];
-  if (!slot || slot.options.length < 2) return;
-  slot.current_index = (slot.current_index + direction + slot.options.length) % slot.options.length;
-  render();
+  if (!slot) return;
+  const indices = visibleArtIndices(slot);
+  if (indices.length < 2) return;
+  slot.current_index = indices[(indices.indexOf(slot.current_index) + direction + indices.length) % indices.length];
+  renderSlot(slotIndex);
 }
 
 function openArtModal(slotIndex) {
@@ -1514,23 +1816,30 @@ function renderModal() {
   if (!slot) return;
 
   els.modalTitle.textContent = `Select version: ${slot.quantity}x ${slot.name}`;
-  els.modalMeta.textContent = `${slot.options.length} eligible art option(s). Click a thumbnail to use it.`;
+  const gameplayContainer = document.querySelector("#modalGameplay");
+  gameplayContainer.replaceChildren();
+  if (slot.gameplay_groups) gameplayContainer.appendChild(gameplayControls(slot, state.modal.slotIndex));
+  const indices = visibleArtIndices(slot);
+  els.modalMeta.textContent = slot.filters_bypassed
+    ? `No printings matched your filters. Showing all ${slot.options.length} art option(s).`
+    : `${indices.length} eligible art option(s). Click a thumbnail to use it.`;
 
   els.modalThumbs.textContent = "";
   const fragment = document.createDocumentFragment();
-  slot.options.forEach((thumbOption, index) => {
+  indices.forEach(index => {
+    const thumbOption = slot.options[index];
     const button = document.createElement("button");
     button.className = `modal-thumb${index === slot.current_index ? " active" : ""}`;
     button.title = `${thumbOption.display_name} | ${thumbOption.label}`;
     button.addEventListener("click", () => {
       slot.current_index = index;
-      render();
+      renderSlot(state.modal.slotIndex);
       closeArtModal();
     });
     const img = document.createElement("img");
     img.loading = "lazy";
     img.decoding = "async";
-    img.src = thumbOption.image_url;
+    img.src = thumbOption.thumbnail_url || thumbOption.image_url;
     img.alt = thumbOption.display_name;
     button.appendChild(img);
     const label = document.createElement("span");
@@ -1557,6 +1866,72 @@ function selectedPrintCards() {
     }
   });
   return cards;
+}
+
+function listCardsForSection(section, title, sections = state.deckSections) {
+  const entries = (sections[section] || []).map(entry => ({
+    name: String(entry.name || "").trim(),
+    quantity: Math.max(1, Number(entry.quantity) || 1),
+  })).filter(entry => entry.name);
+  if (!entries.length) return [];
+  const settings = printSettings();
+  const minFont = 6;
+  const maxFont = 18;
+  const widthPoints = Math.max(20, (settings.card_width_mm - 8) * 72 / 25.4);
+  const heightPoints = Math.max(20, (settings.card_height_mm - 19) * 72 / 25.4);
+  const gapPoints = 2.5 * 72 / 25.4;
+  const lineCount = (items, fontSize, columns) => {
+    const columnWidth = (widthPoints - gapPoints * (columns - 1)) / columns;
+    const charsPerLine = Math.max(4, Math.floor(columnWidth / (fontSize * 0.52)));
+    return items.reduce((total, entry) =>
+      total + Math.max(1, Math.ceil(`${entry.quantity} ${entry.name}`.length / charsPerLine)), 0);
+  };
+  const fits = (items, fontSize, columns) => {
+    const linesPerColumn = Math.max(1, Math.floor(heightPoints / (fontSize * 1.18)));
+    return lineCount(items, fontSize, columns) <= linesPerColumn * columns;
+  };
+  const pages = [];
+  let page = [];
+  entries.forEach(entry => {
+    if (page.length && !fits([...page, entry], minFont, 2)) {
+      pages.push(page);
+      page = [];
+    }
+    page.push(entry);
+  });
+  if (page.length) pages.push(page);
+  return pages.map((pageEntries, index) => {
+    const textColumns = fits(pageEntries, minFont, 1) ? 1 : 2;
+    let fontSize = maxFont;
+    while (fontSize > minFont && !fits(pageEntries, fontSize, textColumns)) fontSize -= 0.25;
+    return {
+      kind: "list",
+      name: pages.length > 1 ? `${title} ${index + 1}/${pages.length}` : title,
+      title: pages.length > 1 ? `${title} (${index + 1}/${pages.length})` : title,
+      entries: pageEntries,
+      text_columns: textColumns,
+      font_size_pt: fontSize,
+      print_upscaled: false,
+    };
+  });
+}
+
+function refreshListCards(remember = true) {
+  if (remember) rememberPrintCards();
+  const retained = state.printCards.filter(card => card.list_origin !== "current").flatMap(card => {
+    if (card.kind !== "list") return [card];
+    return listCardsForSection("mainboard", card.title, {mainboard: card.entries})
+      .map(updated => ({...updated, list_origin: "attached"}));
+  });
+  const title = els.listCardTitle.value.trim() || "Decklist";
+  const listCards = [];
+  if (!state.listsOnly && els.addDecklistCard.checked) listCards.push(...listCardsForSection("mainboard", title));
+  if (!state.listsOnly && els.addSideboardCard.checked) listCards.push(...listCardsForSection("sideboard", "Sideboard"));
+  const attachedIndex = retained.findIndex(card => card.kind === "list");
+  retained.splice(attachedIndex < 0 ? retained.length : attachedIndex, 0,
+    ...listCards.map(card => ({...card, list_origin: "current"})));
+  state.printCards = retained;
+  renderPrintPreview();
 }
 
 function selectedImages() {
@@ -1610,9 +1985,15 @@ function renderPrintPreview() {
     const previewFragment = document.createDocumentFragment();
     els.downloadPdf.disabled = !cards.length;
     els.undoPrintEdit.disabled = !state.printHistory.length;
-    const upscaledCount = cards.filter(card => card.print_upscaled).length;
-    const originalCount = cards.length - upscaledCount;
-    els.printSummary.textContent = `${cards.length} card(s): ${upscaledCount} AI 2×, ${originalCount} original fallback. ${layout.columns} x ${layout.rows} per page, ${pageCount} page(s).`;
+    const listCount = cards.filter(card => card.kind === "list").length;
+    const imageCards = cards.filter(card => card.kind !== "list");
+    const customCount = imageCards.filter(card => card.kind === "custom").length;
+    const pulledCards = imageCards.filter(card => card.kind !== "custom");
+    const upscaledCount = pulledCards.filter(card => card.print_upscaled).length;
+    const originalCount = pulledCards.length - upscaledCount;
+    els.printSummary.textContent = state.listsOnly
+      ? `${listCount} text list card(s). ${layout.columns} x ${layout.rows} per page, ${pageCount} page(s).`
+      : `${cards.length} item(s): ${upscaledCount} AI 2×, ${originalCount} original fallback, ${customCount} added image(s), ${listCount} list card(s). ${layout.columns} x ${layout.rows} per page, ${pageCount} page(s).`;
     if (!cards.length) {
       const message = document.createElement("p");
       message.textContent = "No cards in this PDF. Close Print setup to restore the deck selection.";
@@ -1630,31 +2011,54 @@ function renderPrintPreview() {
       const start = pageIndex * layout.perPage;
       cards.slice(start, start + layout.perPage).forEach((card, pageCardIndex) => {
         const cardIndex = start + pageCardIndex;
-        const src = card.image_url;
         const cell = document.createElement("div");
         cell.className = "print-cell";
-        const img = document.createElement("img");
-        img.className = "print-card";
-        img.loading = pageIndex < 2 ? "eager" : "lazy";
-        img.decoding = "async";
-        img.alt = "Selected card";
-        if (settings.bleed_mm > 0) {
-          img.classList.add("refining");
-          img.addEventListener("load", () => {
-            if (renderId !== state.previewRenderId || !img.isConnected) return;
-            const refined = new Image();
-            refined.onload = () => {
+        if (card.kind === "list") {
+          const listCard = document.createElement("div");
+          listCard.className = "print-list-card";
+          const physicalCardWidthPx = settings.card_width_mm * 96 / 25.4;
+          const previewCardWidthPx = settings.card_width_mm / layout.pageWidth * previewWidth;
+          const previewScale = previewCardWidthPx / physicalCardWidthPx;
+          listCard.style.fontSize = `${card.font_size_pt * 96 / 72 * previewScale}px`;
+          const heading = document.createElement("h3");
+          heading.textContent = card.title;
+          heading.style.fontSize = `${Math.min(18, Math.max(9, card.font_size_pt * 1.25)) * 96 / 72 * previewScale}px`;
+          const entries = document.createElement("div");
+          entries.className = "print-list-entries";
+          entries.style.columnCount = String(card.text_columns || 1);
+          (card.entries || []).forEach(entry => {
+            const line = document.createElement("div");
+            line.className = "print-list-entry";
+            line.textContent = `${entry.quantity} ${entry.name}`;
+            entries.appendChild(line);
+          });
+          listCard.append(heading, entries);
+          cell.appendChild(listCard);
+        } else {
+          const src = card.image_url;
+          const img = document.createElement("img");
+          img.className = "print-card";
+          img.loading = pageIndex < 2 ? "eager" : "lazy";
+          img.decoding = "async";
+          img.alt = "Selected card";
+          if (settings.bleed_mm > 0 || card.kind === "custom") {
+            img.classList.add("refining");
+            img.addEventListener("load", () => {
               if (renderId !== state.previewRenderId || !img.isConnected) return;
-              img.src = refined.src;
-              img.classList.remove("refining");
-              img.classList.add("ready");
-            };
-            refined.onerror = () => img.classList.remove("refining");
-            refined.src = printImageUrl(src, settings);
-          }, { once: true });
+              const refined = new Image();
+              refined.onload = () => {
+                if (renderId !== state.previewRenderId || !img.isConnected) return;
+                img.src = refined.src;
+                img.classList.remove("refining");
+                img.classList.add("ready");
+              };
+              refined.onerror = () => img.classList.remove("refining");
+              refined.src = printImageUrl(src, settings);
+            }, { once: true });
+          }
+          img.src = src;
+          cell.appendChild(img);
         }
-        img.src = src;
-        cell.appendChild(img);
         if (settings.cut_lines && settings.bleed_mm > 0) {
           const cutLines = document.createElement("div");
           cutLines.className = "print-cut-lines";
@@ -1703,9 +2107,11 @@ function renderPrintPreview() {
         actions.append(duplicate, remove);
         cell.appendChild(actions);
         const qualityBadge = document.createElement("span");
-        qualityBadge.className = `print-quality-badge ${card.print_upscaled ? "upscaled" : "original"}`;
-        qualityBadge.textContent = card.print_upscaled ? "AI 2×" : "Original";
-        qualityBadge.title = card.print_upscaled
+        qualityBadge.className = `print-quality-badge ${card.kind === "list" ? "list" : (card.kind === "custom" ? "custom" : (card.print_upscaled ? "upscaled" : "original"))}`;
+        qualityBadge.textContent = card.kind === "list" ? "List" : (card.kind === "custom" ? "Image" : (card.print_upscaled ? "AI 2×" : "Original"));
+        qualityBadge.title = card.kind === "list" ? "Generated deck list card." : card.kind === "custom"
+          ? "A local image fitted to the same printable card box."
+          : card.print_upscaled
           ? "The upscaled 2× image will be used for this card in the PDF."
           : "No cached upscale was available when this deck was fetched; the original image will be used.";
         cell.appendChild(qualityBadge);
@@ -1792,13 +2198,117 @@ function undoPrintEdit() {
   renderPrintPreview();
 }
 
+function setListsOnly(value) {
+  state.listsOnly = value;
+  [els.listCardTitle, els.addDecklistCard, els.addSideboardCard].forEach(control => control.closest("label").hidden = value);
+  els.addPrintImages.hidden = value;
+}
+
+const listUi = Object.fromEntries(["printListsButton", "appendPrintLists", "listsTitle", "listsModal", "listsClose", "standaloneListTitle", "standaloneListText", "queueList", "importLists", "listFiles", "listQueue", "listError", "previewLists"].map(id => [id, document.getElementById(id)]));
+let appendingLists = false;
+function renderListQueue() {
+  listUi.listQueue.replaceChildren();
+  state.standaloneDecks.forEach((deck, index) => {
+    const row = document.createElement("li");
+    row.textContent = `${deck.title} (${Object.values(deck.sections).flat().reduce((n, entry) => n + entry.quantity, 0)} cards) `;
+    const remove = document.createElement("button");
+    remove.textContent = "Remove";
+    remove.addEventListener("click", () => { state.standaloneDecks.splice(index, 1); renderListQueue(); });
+    row.appendChild(remove);
+    listUi.listQueue.appendChild(row);
+  });
+  listUi.previewLists.disabled = !state.standaloneDecks.length;
+}
+async function queueDeckLists(decks) {
+  listUi.queueList.disabled = listUi.importLists.disabled = listUi.previewLists.disabled = true;
+  listUi.listError.textContent = "Reading deck lists...";
+  try {
+    const data = await api("/api/parse-print-lists", {method: "POST", body: JSON.stringify({game: document.querySelector("#cardGame").value, decks})});
+    state.standaloneDecks.push(...data.decks);
+    listUi.listError.textContent = `Added ${data.decks.length} deck(s).`;
+    return true;
+  } catch (error) {
+    listUi.listError.textContent = error.message;
+    return false;
+  } finally {
+    listUi.queueList.disabled = listUi.importLists.disabled = false;
+    renderListQueue();
+  }
+}
+function openLists(append = false) {
+  appendingLists = append;
+  listUi.listsTitle.textContent = append ? "Add decklists to this print" : "Print deck lists only";
+  listUi.previewLists.textContent = append ? "Add queued lists to print" : "Preview queued lists";
+  if (!listUi.standaloneListText.value) listUi.standaloneListText.value = els.deckText.value;
+  listUi.listError.textContent = "";
+  renderListQueue();
+  listUi.listsModal.hidden = false;
+  if (append) els.printModal.hidden = true;
+  document.body.style.overflow = "hidden";
+}
+listUi.printListsButton.addEventListener("click", () => openLists(false));
+listUi.appendPrintLists.addEventListener("click", () => openLists(true));
+function closeLists() {
+  listUi.listsModal.hidden = true;
+  if (appendingLists) els.printModal.hidden = false;
+  document.body.style.overflow = els.printModal.hidden ? "" : "hidden";
+}
+listUi.listsClose.addEventListener("click", closeLists);
+listUi.queueList.addEventListener("click", async () => {
+  if (await queueDeckLists([{title: listUi.standaloneListTitle.value, deck_text: listUi.standaloneListText.value}])) {
+    listUi.standaloneListTitle.value = listUi.standaloneListText.value = "";
+  }
+});
+listUi.importLists.addEventListener("click", () => listUi.listFiles.click());
+listUi.listFiles.addEventListener("change", async () => {
+  try {
+    const decks = await Promise.all(Array.from(listUi.listFiles.files).map(async file => ({title: file.name.replace(/\.[^.]+$/, ""), deck_text: await file.text()})));
+    if (decks.length) await queueDeckLists(decks);
+  } catch (error) { listUi.listError.textContent = error.message; }
+  finally { listUi.listFiles.value = ""; }
+});
+listUi.previewLists.addEventListener("click", () => {
+  if (!state.standaloneDecks.length) return;
+  const cards = state.standaloneDecks.flatMap(deck =>
+    ["mainboard", "sideboard", "maybeboard"].flatMap(section =>
+      listCardsForSection(section, section === "mainboard" ? deck.title : `${deck.title} — ${section === "sideboard" ? "Sideboard" : "Maybeboard"}`, deck.sections)))
+    .map(card => ({...card, list_origin: "attached"}));
+  if (appendingLists) {
+    rememberPrintCards();
+    state.printCards.push(...cards);
+  } else {
+    setListsOnly(true);
+    state.printHistory = [];
+    state.printCards = cards;
+  }
+  state.standaloneDecks = [];
+  closeLists();
+  els.printModal.hidden = false;
+  document.body.style.overflow = "hidden";
+  renderPrintPreview();
+});
+
 function openPrintSetup() {
   prepareAndOpenPrintSetup();
 }
 
 async function prepareAndOpenPrintSetup() {
+  setListsOnly(false);
+  const unresolved = state.slots.find(slot => slot.gameplay_groups?.length && !slot.options[slot.current_index]);
+  if (unresolved) {
+    toast(`Choose a gameplay version for ${unresolved.name} before printing.`);
+    openArtModal(state.slots.indexOf(unresolved));
+    return;
+  }
   const cards = selectedPrintCards();
-  if (!cards.length) return;
+  if (!cards.length) {
+    state.printCards = [];
+    state.printHistory = [];
+    els.printModal.hidden = false;
+    document.body.style.overflow = "hidden";
+    refreshListCards(false);
+    return;
+  }
   setBusy(true);
   els.exportButton.textContent = "Preparing selected arts...";
   els.status.textContent = `Downloading and AI-upscaling ${new Set(cards.map(card => card.preference_id)).size} selected art(s)...`;
@@ -1822,6 +2332,7 @@ async function prepareAndOpenPrintSetup() {
       const result = prepared[option.preference_id];
       if (!result) return;
       option.image_url = result.image_url;
+      option.thumbnail_url = result.thumbnail_url || result.image_url;
       option.print_upscaled = Boolean(result.print_upscaled);
     }));
     state.printCards = selectedPrintCards();
@@ -1829,7 +2340,7 @@ async function prepareAndOpenPrintSetup() {
     els.printModal.hidden = false;
     document.body.style.overflow = "hidden";
     render();
-    renderPrintPreview();
+    refreshListCards(false);
     els.status.textContent = `Prepared ${data.prepared_count} selected art(s); ${data.upscaled_count} AI-upscaled.`;
     if (data.warning) toast(data.warning);
   } catch (error) {
@@ -1839,6 +2350,83 @@ async function prepareAndOpenPrintSetup() {
     els.operationProgress.hidden = true;
     els.exportButton.textContent = "Print setup";
     setBusy(false);
+  }
+}
+
+function fileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}.`));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function importCustomArtFiles() {
+  const slotIndex = state.customArtSlotIndex;
+  const slot = state.slots[slotIndex];
+  const files = Array.from(els.customArtFiles.files || []);
+  els.customArtFiles.value = "";
+  state.customArtSlotIndex = null;
+  if (!slot || !files.length) return;
+  setBusy(true);
+  els.status.textContent = `Adding custom art for ${slot.name}...`;
+  try {
+    const images = await Promise.all(files.map(async file => ({
+      name: file.name,
+      data_url: await fileAsDataUrl(file),
+    })));
+    const data = await api("/api/import-custom-art", {
+      method: "POST",
+      body: JSON.stringify({ job_id: state.jobId, card_name: slot.name, images }),
+    });
+    const firstNewIndex = slot.options.length;
+    slot.options.push(...data.options);
+    if (slot.gameplay_groups) slot.all_gameplay = true;
+    slot.current_index = firstNewIndex;
+    render();
+    els.status.textContent = `Added ${data.options.length} custom art option(s) for ${slot.name}.`;
+    toast(`Custom art added and selected for ${slot.name}.`);
+  } catch (error) {
+    els.status.textContent = error.message;
+    toast(error.message);
+  } finally {
+    setBusy(false);
+    render();
+  }
+}
+
+async function addPrintImageFiles() {
+  const files = Array.from(els.printImageFiles.files || []);
+  if (!files.length) return;
+  els.addPrintImages.disabled = true;
+  els.addPrintImages.textContent = "Adding images...";
+  try {
+    const images = await Promise.all(files.map(async file => ({
+      name: file.name,
+      data_url: await fileAsDataUrl(file),
+    })));
+    const data = await api("/api/add-print-images", {
+      method: "POST",
+      body: JSON.stringify({ job_id: state.jobId, images }),
+    });
+    state.jobId = data.job_id;
+    rememberPrintCards();
+    state.printCards.push(...data.images.map(image => ({
+      kind: "custom",
+      preference_id: image.preference_id,
+      image_url: image.image_url,
+      name: image.name,
+      print_upscaled: false,
+    })));
+    renderPrintPreview();
+    toast(`Added ${data.images.length} image file(s) to the print queue.`);
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    els.printImageFiles.value = "";
+    els.addPrintImages.disabled = false;
+    els.addPrintImages.textContent = "Add image files";
   }
 }
 
@@ -1861,7 +2449,9 @@ async function downloadPrintablePdf() {
         job_id: state.jobId,
         filename: els.pdfFilename.value,
         slots: state.slots,
-        print_items: state.printCards.map(card => ({ preference_id: card.preference_id })),
+        print_items: state.printCards.map(card => card.kind === "list"
+          ? { kind: "list", title: card.title, entries: card.entries }
+          : { kind: "image", preference_id: card.preference_id }),
         ...printSettings(),
       }),
     });
@@ -1879,14 +2469,12 @@ async function downloadPrintablePdf() {
     els.pdfProgressText.textContent = "PDF ready. Starting download...";
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
-    const disposition = response.headers.get("Content-Disposition") || "";
-    const match = disposition.match(/filename="([^"]+)"/);
     link.href = url;
-    link.download = match ? match[1] : "cards.pdf";
+    link.download = operation.filename || "cards.pdf";
     document.body.appendChild(link);
     link.click();
     link.remove();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
     els.status.textContent = "Printable PDF created.";
     toast("Printable PDF downloaded. Print it at 100% / Actual size.");
   } catch (error) {
@@ -1899,30 +2487,6 @@ async function downloadPrintablePdf() {
   }
 }
 
-async function savePreferences() {
-  const choices = state.slots
-    .map(slot => {
-      const selected = slot.options[slot.current_index];
-      return selected ? { name: slot.name, preference_id: selected.preference_id } : null;
-    })
-    .filter(Boolean);
-  if (!choices.length) {
-    toast("No preferences to save.");
-    return;
-  }
-  const profile = els.preferenceProfile.value;
-  if (!confirm(`Save preferred art for ${choices.length} card(s) to the “${profile}” profile?`)) return;
-  try {
-    const data = await api("/api/preferences", {
-      method: "POST",
-      body: JSON.stringify({ choices, profile }),
-    });
-    toast(`Saved preferred art for ${data.saved} card(s) in “${data.profile}”.`);
-  } catch (error) {
-    toast(error.message);
-  }
-}
-
 function escapeHtml(value) {
   return String(value)
     .replaceAll("&", "&amp;")
@@ -1931,53 +2495,81 @@ function escapeHtml(value) {
     .replaceAll('"', "&quot;");
 }
 
+document.querySelector("#cardGame").addEventListener("change", (event) => {
+  document.querySelector("#gameHelp").textContent = event.target.value === "pokemon"
+    ? "Paste an English Limitless or Pokémon TCG Live export, or enter names and quantities. Set codes and card numbers select the requested printing."
+    : event.target.value === "riftbound"
+    ? "Enter full Riftbound card names and quantities, e.g. 3 Ahri, Alluring. Optional printing: (OGN) 066. Legends, battlefields, and runes are included. Artwork from Riftcodex."
+    : "Enter card names with quantities.";
+});
+function updateDoubleSidedHighlight() {
+  els.grid.classList.toggle("highlight-double-sided", els.highlightDoubleSided.checked);
+}
+els.highlightDoubleSided.addEventListener("change", () => {
+  updateDoubleSidedHighlight();
+  scheduleSetFilterSave();
+});
+updateDoubleSidedHighlight();
 els.fetchButton.addEventListener("click", fetchArts);
 els.undoCardDelete.addEventListener("click", undoCardDelete);
 els.exportButton.addEventListener("click", openPrintSetup);
-els.savePreferencesButton.addEventListener("click", savePreferences);
-els.newProfile.addEventListener("click", () => openProfileDialog("create"));
-els.renameProfile.addEventListener("click", () => openProfileDialog("rename"));
-els.deleteProfile.addEventListener("click", () => openProfileDialog("delete"));
-els.profileModalClose.addEventListener("click", closeProfileDialog);
-els.profileModalCancel.addEventListener("click", closeProfileDialog);
-els.profileModalConfirm.addEventListener("click", submitProfileDialog);
-els.profileNameInput.addEventListener("keydown", event => {
-  if (event.key === "Enter") submitProfileDialog();
-});
-els.preferenceProfile.addEventListener("change", () => {
-  updatePreferenceProfiles("select").catch(error => toast(error.message));
-});
-els.useSavedPreferences.addEventListener("change", () => {
-  updatePreferenceProfiles("configure").then(data => {
-    toast(data.use_saved_preferences ? "Saved preferences enabled." : "Saved preferences disabled.");
-  }).catch(error => toast(error.message));
-});
 els.modalClose.addEventListener("click", closeArtModal);
 els.printClose.addEventListener("click", closePrintSetup);
 els.undoPrintEdit.addEventListener("click", undoPrintEdit);
 els.downloadPdf.addEventListener("click", downloadPrintablePdf);
+els.addPrintImages.addEventListener("click", () => els.printImageFiles.click());
+els.printImageFiles.addEventListener("change", addPrintImageFiles);
+els.customArtFiles.addEventListener("change", importCustomArtFiles);
+els.setFilterSearch.addEventListener("input", renderExcludedSets);
+els.useCategoryPriority.addEventListener("change", () => {
+  state.useCategoryPriority = els.useCategoryPriority.checked;
+  renderPreferenceCategories();
+  scheduleCategorySave();
+  if (state.slots.length) toast("Category sorting preference saved. Fetch arts again to apply it.");
+});
+els.hideFoilOnly.addEventListener("change", () => {
+  scheduleSetFilterSave();
+  if (state.slots.length) toast("Foil-only filter saved. Fetch arts again to apply it.");
+});
 [els.pageSize, els.orientation, els.cardWidth, els.cardHeight, els.bleed, els.cutLines, els.guideWidth]
-  .forEach(control => control.addEventListener("input", schedulePrintPreview));
+  .forEach(control => control.addEventListener("input", () => {
+    if ((state.printCards.some(card => card.kind === "list") || els.addDecklistCard.checked || els.addSideboardCard.checked) &&
+        (control === els.cardWidth || control === els.cardHeight)) refreshListCards(false);
+    else schedulePrintPreview();
+  }));
+[els.addDecklistCard, els.addSideboardCard].forEach(control =>
+  control.addEventListener("change", () => refreshListCards(true)));
+els.listCardTitle.addEventListener("input", () => {
+  if (els.addDecklistCard.checked) refreshListCards(false);
+});
 els.artModal.addEventListener("click", event => {
   if (event.target === els.artModal) closeArtModal();
 });
-els.profileModal.addEventListener("click", event => {
-  if (event.target === els.profileModal) closeProfileDialog();
-});
 document.addEventListener("keydown", event => {
   if (event.key !== "Escape") return;
-  if (!els.profileModal.hidden) closeProfileDialog();
   if (state.modal) closeArtModal();
   if (!els.printModal.hidden) closePrintSetup();
+  if (!listUi.listsModal.hidden) closeLists();
 });
 setBusy(false);
 loadSettings().catch(error => toast(error.message));
 """
 
 
+PREVIEW_IMAGE_VERSION = "validated-upscale-v5"
+
+
+def local_image_url(job_id: str, preference_id: str) -> str:
+    return (
+        f"/api/image?job={urllib.parse.quote(job_id)}"
+        f"&id={urllib.parse.quote(preference_id)}"
+        f"&v={PREVIEW_IMAGE_VERSION}"
+    )
+
+
 def option_to_json(option: core.ArtOption, job_id: str, upscaled_ids: set[str] | None = None) -> dict:
     image_url = (
-        f"/api/image?job={urllib.parse.quote(job_id)}&id={urllib.parse.quote(option.preference_id)}"
+        local_image_url(job_id, option.preference_id)
         if option.cache_path.exists()
         else option.preview_url or option.png_url
     )
@@ -1990,7 +2582,13 @@ def option_to_json(option: core.ArtOption, job_id: str, upscaled_ids: set[str] |
         "selected": option.selected,
         "print_upscaled": option.preference_id in (upscaled_ids or set()),
         "image_url": image_url,
+        "thumbnail_url": (
+            image_url + f"&thumbnail=1&mtime={option.cache_path.stat().st_mtime_ns}"
+            if option.cache_path.is_file() else image_url
+        ),
         "preference_categories": list(option.preference_categories),
+        "foil_only": option.foil_only,
+        "is_double_sided": option.is_double_sided,
     }
 
 
@@ -2010,6 +2608,8 @@ def option_source_to_json(option: core.ArtOption) -> dict:
         "cache_path": str(option.cache_path),
         "preference_key": option.preference_key,
         "preference_categories": list(option.preference_categories),
+        "foil_only": option.foil_only,
+        "is_double_sided": option.is_double_sided,
     }
 
 
@@ -2029,19 +2629,68 @@ def option_from_source(data: dict) -> core.ArtOption:
         preview_url=str(data.get("preview_url") or ""),
         preference_key=str(data.get("preference_key") or ""),
         preference_categories=tuple(str(value) for value in (data.get("preference_categories") or [])),
+        foil_only=bool(data.get("foil_only")),
+        is_double_sided=bool(data.get("is_double_sided")),
     )
 
 
-def slot_to_json(slot: core.CardSlot, job_id: str, upscaled_ids: set[str] | None = None) -> dict:
-    return {
+def slot_to_json(slot: core.CardSlot, job_id: str, upscaled_ids: set[str] | None = None, gameplay: dict | None = None) -> dict:
+    result = {
         "name": slot.entry.name,
+        "is_double_sided": slot.is_double_sided or any(option.is_double_sided for option in slot.options),
         "quantity": slot.entry.quantity,
+        "section": slot.entry.section,
         "requested_set_code": slot.entry.requested_set_code,
         "requested_collector_number": slot.entry.requested_collector_number,
         "requested_printing_missing": slot.requested_printing_missing,
+        "filters_bypassed": slot.filters_bypassed,
         "current_index": slot.current_index,
         "options": [option_to_json(option, job_id, upscaled_ids) for option in slot.options],
     }
+    if gameplay is not None:
+        result.update({key: value for key, value in gameplay.items() if key != "option_gameplay"})
+        for option in result["options"]:
+            option["gameplay_id"] = gameplay["option_gameplay"].get(option["preference_id"])
+        eligible = [index for index, option in enumerate(result["options"])
+                    if result["gameplay_group"] and option["gameplay_id"] == result["gameplay_group"]]
+        if result["current_index"] not in eligible:
+            result["current_index"] = eligible[0] if eligible else -1
+    return result
+
+
+def parse_print_lists(payload: dict) -> list[dict]:
+    """Parse standalone lists locally, without creating an artwork fetch job."""
+    game = str(payload.get("game") or "mtg")
+    if game not in {"mtg", "pokemon", "riftbound"}:
+        raise ValueError("Choose Magic: The Gathering, Pokémon, or Riftbound.")
+    decks = payload.get("decks")
+    if not isinstance(decks, list) or not decks or len(decks) > 100:
+        raise ValueError("Add between 1 and 100 deck lists at a time.")
+    parser = {"pokemon": pokemon_cards.parse_deck_list, "riftbound": riftbound_cards.parse_deck_list}.get(game, core.parse_deck_list)
+    result = []
+    for index, deck in enumerate(decks, 1):
+        if not isinstance(deck, dict):
+            raise ValueError("Each deck must contain a name and decklist text.")
+        title = str(deck.get("title") or "").strip()[:60] or f"Decklist {index}"
+        entries = parser(str(deck.get("deck_text") or "").lstrip("\ufeff"))
+        if not entries:
+            raise ValueError(f"{title}: paste at least one card name.")
+        result.append({"title": title, "sections": deck_sections_to_json(entries)})
+    return result
+
+
+def deck_sections_to_json(entries: list[core.DeckEntry]) -> dict[str, list[dict]]:
+    sections = {"mainboard": [], "sideboard": [], "maybeboard": []}
+    positions: dict[tuple[str, str], int] = {}
+    for entry in entries:
+        section = entry.section if entry.section in sections else "mainboard"
+        key = (section, core.normalize_name(entry.name))
+        if key in positions:
+            sections[section][positions[key]]["quantity"] += entry.quantity
+        else:
+            positions[key] = len(sections[section])
+            sections[section].append({"name": entry.name, "quantity": entry.quantity})
+    return sections
 
 
 def apply_default_selection(entry: core.DeckEntry, options: list[core.ArtOption], preferences: dict[str, str]) -> tuple[int, bool]:
@@ -2074,14 +2723,40 @@ def apply_default_selection(entry: core.DeckEntry, options: list[core.ArtOption]
     return 0, requested_missing
 
 
+def failed_deck_line(entry: core.DeckEntry) -> str:
+    return entry.source_line or f"{entry.quantity}x {entry.name}"
+
+
+def fetch_completion_log(
+    total_options: int,
+    slots: list[core.CardSlot],
+    total_entries: int,
+    failed_lines: list[str],
+) -> list[str]:
+    found = sum(1 for slot in slots if slot.options)
+    lines = [f"Finished. Found {total_options} art option(s) across {found}/{total_entries} card(s)."]
+    if failed_lines:
+        lines.append(f"Failed to find: {'; '.join(failed_lines)}")
+    return lines
+
+
+def card_client_class(game):
+    return {"pokemon": pokemon_cards.PokemonClient, "riftbound": riftbound_cards.RiftboundClient}.get(game, core.ScryfallClient)
+
+
 def start_fetch_job(payload: dict) -> str:
-    entries = core.parse_deck_list(str(payload.get("deck_text", "")))
+    game = str(payload.get("game") or "mtg")
+    if game not in {"mtg", "pokemon", "riftbound"}:
+        raise ValueError("Choose Magic: The Gathering, Pokémon, or Riftbound.")
+    parser = {"pokemon": pokemon_cards.parse_deck_list, "riftbound": riftbound_cards.parse_deck_list}.get(game, core.parse_deck_list)
+    entries = parser(str(payload.get("deck_text", "")))
     if not entries:
         raise ValueError("Paste at least one card name.")
 
+    deck_sections = deck_sections_to_json(entries)
     ignore_basics = core.coerce_setting_bool(payload.get("ignore_basics"), core.DEFAULT_IGNORE_BASICS)
     ignored_basic_count = 0
-    if ignore_basics:
+    if ignore_basics and game == "mtg":
         original_count = len(entries)
         entries = core.exclude_basic_lands(entries)
         ignored_basic_count = original_count - len(entries)
@@ -2093,27 +2768,37 @@ def start_fetch_job(payload: dict) -> str:
         core.DEFAULT_UPDATE_SCRYFALL_IMAGES,
     )
     current_settings = core.load_settings()
-    use_saved_preferences = core.coerce_setting_bool(
-        payload.get("use_saved_preferences"),
-        core.DEFAULT_USE_SAVED_PREFERENCES,
-    )
-    preference_profiles = core.load_preference_profiles()
-    preference_profile = core.resolve_preference_profile_name(
-        payload.get("preference_profile") or current_settings.get(core.PREFERENCE_PROFILE_SETTING),
-        preference_profiles,
-    )
     preference_categories = core.normalize_art_preference_categories(
         payload.get("art_preference_categories"),
         current_settings,
     )
+    use_category_priority = core.coerce_setting_bool(
+        payload.get("use_category_priority"),
+        core.coerce_setting_bool(
+            current_settings.get(core.USE_CATEGORY_PRIORITY_SETTING),
+            core.DEFAULT_USE_CATEGORY_PRIORITY,
+        ),
+    )
+    excluded_set_codes = core.normalize_excluded_set_codes(
+        payload.get("excluded_set_codes", current_settings.get(core.EXCLUDED_SET_CODES_SETTING))
+    )
+    hide_foil_only = core.coerce_setting_bool(
+        payload.get("hide_foil_only"),
+        core.coerce_setting_bool(
+            current_settings.get(core.HIDE_FOIL_ONLY_SETTING),
+            core.DEFAULT_HIDE_FOIL_ONLY,
+        ),
+    )
     settings = {
         "cache_dir": str(payload.get("cache_dir") or core.DEFAULT_CACHE_DIR),
         "export_parent": str(payload.get("export_parent") or core.DEFAULT_EXPORT_PARENT),
-        core.USE_SAVED_PREFERENCES_SETTING: "true" if use_saved_preferences else "false",
-        core.PREFERENCE_PROFILE_SETTING: preference_profile,
         core.UPDATE_SCRYFALL_IMAGES_SETTING: "true" if update_scryfall_images else "false",
         core.ART_PREFERENCE_CATEGORIES_SETTING: json.dumps(preference_categories),
+        core.USE_CATEGORY_PRIORITY_SETTING: "true" if use_category_priority else "false",
+        core.EXCLUDED_SET_CODES_SETTING: json.dumps(excluded_set_codes),
+        core.HIDE_FOIL_ONLY_SETTING: "true" if hide_foil_only else "false",
         core.IGNORE_BASICS_SETTING: "true" if ignore_basics else "false",
+        "highlight_double_sided": "true" if core.coerce_setting_bool(payload.get("highlight_double_sided"), core.coerce_setting_bool(current_settings.get("highlight_double_sided"), False)) else "false",
     }
     core.save_settings(settings)
 
@@ -2128,19 +2813,23 @@ def start_fetch_job(payload: dict) -> str:
         "done": 0,
         "total": len(entries),
         "total_options": 0,
+        "game": game,
         "cache_dir": settings["cache_dir"],
         "sort_order": str(payload.get("sort_order") or "oldest"),
         "log": initial_log,
         "slots": [],
+        "deck_sections": deck_sections,
     }
     with JOBS_LOCK:
         JOBS[job_id] = job
 
     ordering = {
+        "game": game,
         "sort_order": str(payload.get("sort_order") or "oldest"),
         "preference_categories": preference_categories,
-        "use_saved_preferences": use_saved_preferences,
-        "preference_profile": preference_profile,
+        "use_category_priority": use_category_priority,
+        "excluded_set_codes": excluded_set_codes,
+        "hide_foil_only": hide_foil_only,
     }
     thread = threading.Thread(
         target=run_fetch_job,
@@ -2171,14 +2860,23 @@ def run_fetch_job(
     ordering: dict | None = None,
 ) -> None:
     ordering = ordering or {}
-    preferences = (
-        core.load_preferences(ordering.get("preference_profile"))
-        if core.coerce_setting_bool(ordering.get("use_saved_preferences"), True)
-        else {}
-    )
-    client = core.ScryfallClient(Path(settings["cache_dir"]).expanduser())
+    preferences = {}
+    game = ordering.get("game", "mtg")
+    pokemon = game == "pokemon"
+    client_class = card_client_class(game)
+    client = client_class(Path(settings["cache_dir"]).expanduser())
+    if game != "mtg":
+        ordering = dict(ordering, excluded_set_codes=[], hide_foil_only=False, use_category_priority=False)
     slots: list[core.CardSlot] = []
+    gameplay_views: list[dict | None] = []
+    failed_lines: list[str] = []
+    available_sets: dict[str, str] = {}
     try:
+        if game == "mtg" and hasattr(client, "prepare_bulk_cache"):
+            client.prepare_bulk_cache(lambda text: update_job(job_id, status=text), force_refresh=force_refresh)
+            # Refresh the shared bulk snapshot once, then use local lookups for the deck.
+            if (client.bulk_dir / core.BULK_DEFAULT_CARDS_NAME).exists():
+                force_refresh = False
         for index, entry in enumerate(entries, start=1):
             verb = "Refreshing" if force_refresh else "Fetching"
             update_job(job_id, done=index - 1, status=f"[{index}/{len(entries)}] {verb} {entry.name}")
@@ -2193,55 +2891,90 @@ def run_fetch_job(
                     defer_images=SELECT_FIRST_MODE,
                 )
             except Exception as exc:
+                failed_lines.append(failed_deck_line(entry))
                 update_job(job_id, status=f"Skipping {entry.name}: {exc}")
                 update_job(job_id, done=index)
                 continue
-            options = core.filter_and_sort_art_options(
+            for option in options:
+                code = option.set_code.casefold()
+                if code:
+                    available_sets[code] = option.set_name or option.set_code.upper()
+            double_sided = any(option.is_double_sided for option in options)
+            options, filters_bypassed = core.filter_art_options_with_fallback(
                 options,
                 sort_order=str(ordering.get("sort_order") or "oldest"),
+                requested_set_code=entry.requested_set_code,
+                requested_collector_number=entry.requested_collector_number,
                 preference_categories=ordering.get("preference_categories"),
+                excluded_set_codes=ordering.get("excluded_set_codes"),
+                hide_foil_only=core.coerce_setting_bool(ordering.get("hide_foil_only")),
+                use_category_priority=core.coerce_setting_bool(
+                    ordering.get("use_category_priority"),
+                    core.DEFAULT_USE_CATEGORY_PRIORITY,
+                ),
             )
-            current_index, missing = apply_default_selection(entry, options, preferences)
-            slots.append(core.CardSlot(entry=entry, options=options, current_index=current_index, requested_printing_missing=missing))
+            selection_entry = client.selection_entry(entry, options) if game != "mtg" else entry
+            current_index, missing = apply_default_selection(selection_entry, options, preferences)
+            gameplay_views.append(client.gameplay_view(
+                entry, options, lambda text: update_job(job_id, status=text), force_refresh
+            ) if pokemon else None)
+            slots.append(core.CardSlot(
+                entry=entry,
+                options=options,
+                current_index=current_index,
+                requested_printing_missing=missing,
+                filters_bypassed=filters_bypassed,
+                is_double_sided=double_sided,
+            ))
+            if not options:
+                failed_lines.append(failed_deck_line(entry))
             update_job(job_id, done=index)
 
         total_options = sum(len(slot.options) for slot in slots)
+        completion_log = fetch_completion_log(total_options, slots, len(entries), failed_lines)
+        update_job(job_id, status="Preparing art picker results...")
+        # File/database work must not hold the progress endpoint's shared lock.
+        image_paths = {
+            option.preference_id: str(option.cache_path)
+            for slot in slots for option in slot.options
+        }
+        option_sources = {
+            option.preference_id: option_source_to_json(option)
+            for slot in slots for option in slot.options
+        }
+        sources = list(dict.fromkeys(option.cache_path for slot in slots for option in slot.options))
+        if SELECT_FIRST_MODE and hasattr(client.upscaler, "cached_paths_for_display"):
+            cached_paths = client.upscaler.cached_paths_for_display(sources)
+        else:
+            cached_paths = {source: client.upscaler.cached_path(source) for source in sources}
+        print_image_paths = {
+            option.preference_id: str(cached_paths[option.cache_path])
+            for slot in slots for option in slot.options
+        }
+        upscaled_ids = {
+            preference_id for preference_id, print_path in print_image_paths.items()
+            if Path(print_path) != Path(image_paths.get(preference_id, print_path))
+        }
+        serialized_slots = [slot_to_json(slot, job_id, upscaled_ids, gameplay)
+                            for slot, gameplay in zip(slots, gameplay_views)]
         with JOBS_LOCK:
             job = JOBS[job_id]
-            image_paths = {
-                option.preference_id: str(option.cache_path)
-                for slot in slots
-                for option in slot.options
-            }
-            option_sources = {
-                option.preference_id: option_source_to_json(option)
-                for slot in slots
-                for option in slot.options
-            }
-            print_image_paths = {
-                option.preference_id: str(client.upscaler.cached_path(option.cache_path))
-                for slot in slots
-                for option in slot.options
-            }
-            upscaled_ids = {
-                preference_id
-                for preference_id, print_path in print_image_paths.items()
-                if Path(print_path) != Path(image_paths.get(preference_id, print_path))
-            }
             job.update(
                 {
                     "state": "done",
                     "status": f"Ready: found {total_options} art option(s) across {sum(1 for slot in slots if slot.options)}/{len(slots)} card(s).",
                     "done": len(entries),
                     "total_options": total_options,
-                    "log": job.get("log", [])[-8:]
-                    + [
-                        f"Finished. Found {total_options} art option(s) across {sum(1 for slot in slots if slot.options)}/{len(slots)} card(s)."
+                    "log": job.get("log", [])[-8:] + completion_log,
+                    "failed_lines": failed_lines,
+                    "available_sets": [
+                        {"code": code, "name": name}
+                        for code, name in sorted(available_sets.items(), key=lambda item: (item[1].casefold(), item[0]))
                     ],
                     "image_paths": image_paths,
                     "print_image_paths": print_image_paths,
                     "option_sources": option_sources,
-                    "slots": [slot_to_json(slot, job_id, upscaled_ids) for slot in slots],
+                    "slots": serialized_slots,
                 }
             )
     except Exception as exc:
@@ -2328,7 +3061,8 @@ def prepare_selected(payload: dict, progress_callback=None) -> dict:
     if missing_ids:
         raise ValueError("One or more selected arts no longer belong to this fetch. Find arts again.")
 
-    client = core.ScryfallClient(Path(str(job_snapshot.get("cache_dir") or core.DEFAULT_CACHE_DIR)).expanduser())
+    client_class = card_client_class(job_snapshot.get("game", "mtg"))
+    client = client_class(Path(str(job_snapshot.get("cache_dir") or core.DEFAULT_CACHE_DIR)).expanduser())
     options = [option_from_source(source_records[preference_id]) for preference_id in requested_ids]
     prepared_sources: list[Path] = []
     if progress_callback:
@@ -2341,7 +3075,22 @@ def prepare_selected(payload: dict, progress_callback=None) -> dict:
         if not option.cache_path.exists():
             if not option.png_url:
                 raise ValueError(f"The selected custom art is missing: {option.display_name}")
-            client._download_png(option, lambda text: update_job(job_id, status=text))
+            try:
+                client._download_png(option, lambda text: update_job(job_id, status=text))
+            except urllib.error.HTTPError as exc:
+                if exc.code == 403:
+                    raise ValueError(
+                        f"Cannot download {option.display_name} ({option.set_code.upper()} "
+                        f"#{option.collector_number}): the image host refused access (HTTP 403). "
+                        "Waiting in this screen will not retry it. Check access to cards.scryfall.io, "
+                        "choose another available art, or add custom art, then retry Print setup."
+                    ) from exc
+                raise ValueError(f"Cannot download {option.display_name}: image host returned HTTP {exc.code}.") from exc
+            except urllib.error.URLError as exc:
+                raise ValueError(
+                    f"Cannot download {option.display_name}: image host could not be reached. "
+                    "Check your connection, then retry Print setup."
+                ) from exc
         if not option.cache_path.exists():
             raise ValueError(f"Could not download the selected art: {option.display_name}")
         prepared_sources.append(option.cache_path)
@@ -2370,13 +3119,29 @@ def prepare_selected(payload: dict, progress_callback=None) -> dict:
 
         if progress_callback and pending_upscales:
             progress_callback(25, f"Starting AI upscale for {pending_upscales} art(s)...")
+
+        def upscale_status(text: str) -> None:
+            update_job(job_id, status=text)
+            if progress_callback and text.startswith("Validating and saving AI-upscaled arts:"):
+                progress_callback(93, text)
+
         client.upscaler.ensure_batch(
             prepared_sources,
-            status_callback=lambda text: update_job(job_id, status=text),
+            status_callback=upscale_status,
             progress_callback=upscale_progress,
         )
     except (OSError, core.UpscaleError) as exc:
-        warning = f"AI upscaling was unavailable; original selected images will be used. {exc}"
+        failed = [option.display_name for option in options
+                  if client.upscaler.cached_path(option.cache_path).resolve() == option.cache_path.resolve()]
+        raise core.UpscaleError(
+            "AI upscaling failed for: " + ", ".join(failed) + ". " + str(exc)
+        ) from exc
+
+    failed = [option.display_name for option in options
+              if client.upscaler.cached_path(option.cache_path).resolve() == option.cache_path.resolve()]
+    if failed:
+        raise core.UpscaleError("Valid AI upscales are required for: " + ", ".join(failed)
+                               + ". Try Print setup again.")
 
     prepared = {}
     image_paths = dict(job_snapshot.get("image_paths") or {})
@@ -2392,7 +3157,8 @@ def prepare_selected(payload: dict, progress_callback=None) -> dict:
         if is_upscaled:
             upscaled_count += 1
         prepared[option.preference_id] = {
-            "image_url": f"/api/image?job={urllib.parse.quote(job_id)}&id={urllib.parse.quote(option.preference_id)}",
+            "image_url": local_image_url(job_id, option.preference_id),
+            "thumbnail_url": local_image_url(job_id, option.preference_id) + f"&thumbnail=1&mtime={option.cache_path.stat().st_mtime_ns}",
             "print_upscaled": is_upscaled,
         }
 
@@ -2432,10 +3198,31 @@ def start_prepare_operation(payload: dict) -> str:
                 result=result,
             )
         except Exception as exc:
+            # Frozen desktop builds have no visible stderr. Keep the traceback
+            # so a missing runtime file can be identified from the failing step.
+            try:
+                core.DATA_DIR.mkdir(parents=True, exist_ok=True)
+                (core.DATA_DIR / "print_setup_error.log").write_text(traceback.format_exc(), encoding="utf-8")
+            except OSError:
+                pass
             update_operation(operation_id, 100, str(exc), state="error", error=str(exc))
 
     threading.Thread(target=worker, daemon=True).start()
     return operation_id
+
+
+def require_print_upscale(job: dict, image_id: str, source: Path) -> None:
+    record = (job.get("option_sources") or {}).get(image_id)
+    if not record:
+        return  # Directly uploaded print images and list cards do not use AI preparation.
+    original = Path(record["cache_path"]).expanduser().resolve()
+    cache = card_client_class(job.get("game", "mtg"))(
+        Path(str(job.get("cache_dir") or core.DEFAULT_CACHE_DIR))
+    ).upscaler
+    prepared = cache.cached_path(original).resolve()
+    if prepared == original or prepared != source.resolve():
+        raise ValueError(f"{record.get('display_name') or image_id}: valid AI upscale required. "
+                         "Run Print setup again to retry this card.")
 
 
 def selected_image_paths(payload: dict, job: dict) -> list[Path]:
@@ -2445,6 +3232,7 @@ def selected_image_paths(payload: dict, job: dict) -> list[Path]:
     if "print_items" in payload:
         for item in payload.get("print_items") or []:
             source = Path(str(print_image_paths.get(str(item.get("preference_id") or ""), ""))).expanduser()
+            require_print_upscale(job, str(item.get("preference_id") or ""), source)
             if source.exists():
                 selected.append(source)
         return selected
@@ -2458,6 +3246,7 @@ def selected_image_paths(payload: dict, job: dict) -> list[Path]:
         if not current:
             continue
         source = Path(str(print_image_paths.get(str(current.get("preference_id") or ""), ""))).expanduser()
+        require_print_upscale(job, str(current.get("preference_id") or ""), source)
         if not source.exists():
             continue
         try:
@@ -2468,6 +3257,360 @@ def selected_image_paths(payload: dict, job: dict) -> list[Path]:
     return selected
 
 
+def selected_print_items(payload: dict, job: dict) -> list[dict]:
+    """Resolve printable images while retaining generated list cards in queue order."""
+    if "print_items" not in payload:
+        return [{"kind": "image", "source": source} for source in selected_image_paths(payload, job)]
+    image_paths = dict(job.get("image_paths") or {})
+    print_image_paths = dict(job.get("print_image_paths") or image_paths)
+    resolved: list[dict] = []
+    for raw_item in payload.get("print_items") or []:
+        if str(raw_item.get("kind") or "image").casefold() == "list":
+            entries = []
+            for raw_entry in (raw_item.get("entries") or [])[:300]:
+                name = str(raw_entry.get("name") or "").strip()[:200]
+                if not name:
+                    continue
+                try:
+                    quantity = max(1, min(999, int(raw_entry.get("quantity") or 1)))
+                except (TypeError, ValueError):
+                    quantity = 1
+                entries.append({"name": name, "quantity": quantity})
+            if entries:
+                resolved.append({
+                    "kind": "list",
+                    "title": str(raw_item.get("title") or "Decklist").strip()[:80] or "Decklist",
+                    "entries": entries,
+                })
+            continue
+        preference_id = str(raw_item.get("preference_id") or "")
+        source = Path(str(print_image_paths.get(preference_id, ""))).expanduser()
+        require_print_upscale(job, preference_id, source)
+        if source.exists():
+            resolved.append({"kind": "image", "source": source})
+    return resolved
+
+
+def decode_uploaded_images(raw_images) -> list[tuple[str, bytes]]:
+    """Decode and validate browser-provided image data before anything is written."""
+    from PIL import Image
+
+    if not isinstance(raw_images, list) or not raw_images:
+        raise ValueError("Choose at least one image file.")
+    if len(raw_images) > 50:
+        raise ValueError("Add no more than 50 images at a time.")
+
+    validated = []
+    total_bytes = 0
+    for raw_image in raw_images:
+        if not isinstance(raw_image, dict):
+            raise ValueError("One of the selected files is not a readable image.")
+        name = Path(str(raw_image.get("name") or "image")).name[:200] or "image"
+        data_url = str(raw_image.get("data_url") or "")
+        if "," not in data_url:
+            raise ValueError(f"{name} is not a readable image file.")
+        try:
+            encoded = data_url.split(",", 1)[1]
+            image_data = base64.b64decode(encoded, validate=True)
+        except Exception as exc:
+            raise ValueError(f"{name} is not a readable image file.") from exc
+        total_bytes += len(image_data)
+        if not image_data or len(image_data) > 25 * 1024 * 1024:
+            raise ValueError(f"{name} must be 25 MB or smaller.")
+        if total_bytes > 100 * 1024 * 1024:
+            raise ValueError("The selected images must total 100 MB or less.")
+        try:
+            with Image.open(io.BytesIO(image_data)) as opened:
+                width, height = opened.size
+                opened.verify()
+        except Exception as exc:
+            raise ValueError(f"{name} is not a supported image file.") from exc
+        if width < 1 or height < 1 or width * height > 100_000_000:
+            raise ValueError(f"{name} has unsupported image dimensions.")
+        validated.append((name, image_data))
+    return validated
+
+
+def add_print_images(payload: dict) -> dict:
+    """Validate local image uploads and attach them to a printable job."""
+    validated = decode_uploaded_images(payload.get("images") or [])
+    job_id = str(payload.get("job_id") or "")
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job:
+            job_id = uuid4().hex
+            JOBS[job_id] = {
+                "state": "done",
+                "status": "Local images ready for printing.",
+                "done": 0,
+                "total": 0,
+                "slots": [],
+                "deck_sections": {"mainboard": [], "sideboard": [], "maybeboard": []},
+                "image_paths": {},
+                "print_image_paths": {},
+            }
+
+    upload_dir = Path(tempfile.gettempdir()) / "mtg-art-picker-print-images" / job_id
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    added = []
+    for name, image_data in validated:
+        preference_id = f"local-{uuid4().hex}"
+        destination = upload_dir / f"{preference_id}.img"
+        destination.write_bytes(image_data)
+        with JOBS_LOCK:
+            current_job = JOBS[job_id]
+            current_job.setdefault("image_paths", {})[preference_id] = str(destination)
+            current_job.setdefault("print_image_paths", {})[preference_id] = str(destination)
+        added.append({
+            "preference_id": preference_id,
+            "name": name,
+            "image_url": f"/api/image?job={urllib.parse.quote(job_id)}&id={urllib.parse.quote(preference_id)}",
+        })
+    return {"job_id": job_id, "images": added}
+
+
+def import_custom_art(payload: dict) -> dict:
+    """Persist user-selected artwork for a fetched card and expose it immediately."""
+    from PIL import Image, ImageOps
+
+    job_id = str(payload.get("job_id") or "")
+    requested_name = str(payload.get("card_name") or "").strip()
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        job_snapshot = dict(job or {})
+    if not job_snapshot:
+        raise ValueError("Find arts before adding custom art.")
+    matching_names = [
+        str(slot.get("name") or "")
+        for slot in (job_snapshot.get("slots") or [])
+        if core.normalize_name(str(slot.get("name") or "")) == core.normalize_name(requested_name)
+    ]
+    if not requested_name or not matching_names:
+        raise ValueError("That card no longer belongs to the current art search.")
+    card_name = matching_names[0]
+    validated = decode_uploaded_images(payload.get("images") or [])
+
+    converted = []
+    for original_name, image_data in validated:
+        with Image.open(io.BytesIO(image_data)) as opened:
+            image = ImageOps.exif_transpose(opened).convert("RGBA")
+        output = io.BytesIO()
+        image.save(output, format="PNG", compress_level=3)
+        converted.append((Path(original_name).stem, output.getvalue()))
+
+    card_folder = core.DEFAULT_CUSTOM_ART_DIR / core.safe_folder_name(card_name)
+    card_folder.mkdir(parents=True, exist_ok=True)
+    destinations = []
+    for original_stem, png_data in converted:
+        base_name = core.safe_filename(original_stem) or "custom art"
+        destination = unique_destination(card_folder, f"{base_name}.png")
+        destination.write_bytes(png_data)
+        destinations.append(destination.resolve())
+
+    destination_set = set(destinations)
+    options = [
+        option for option in core.custom_art_options(card_name, core.DEFAULT_CUSTOM_ART_DIR)
+        if option.cache_path.resolve() in destination_set
+    ]
+    if len(options) != len(destinations):
+        raise ValueError("The custom art was saved but could not be added to the current card.")
+
+    with JOBS_LOCK:
+        current_job = JOBS.get(job_id)
+        if current_job is None:
+            raise ValueError("The current art search has expired.")
+        image_paths = current_job.setdefault("image_paths", {})
+        print_image_paths = current_job.setdefault("print_image_paths", {})
+        option_sources = current_job.setdefault("option_sources", {})
+        for option in options:
+            image_paths[option.preference_id] = str(option.cache_path)
+            print_image_paths[option.preference_id] = str(option.cache_path)
+            option_sources[option.preference_id] = option_source_to_json(option)
+        for slot in current_job.get("slots") or []:
+            if core.normalize_name(str(slot.get("name") or "")) != core.normalize_name(card_name):
+                continue
+            existing_ids = {
+                str(raw_option.get("preference_id") or "") for raw_option in (slot.get("options") or [])
+            }
+            slot.setdefault("options", []).extend(
+                option_to_json(option, job_id) for option in options
+                if option.preference_id not in existing_ids
+            )
+        current_job["total_options"] = int(current_job.get("total_options") or 0) + len(options)
+
+    return {"card_name": card_name, "options": [option_to_json(option, job_id) for option in options]}
+
+
+def _wrap_pdf_text(text: str, font_name: str, font_size: float, max_width: float) -> list[str]:
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+
+    words = text.split()
+    lines: list[str] = []
+    current = ""
+    for word in words:
+        candidate = f"{current} {word}".strip()
+        if current and stringWidth(candidate, font_name, font_size) > max_width:
+            lines.append(current)
+            current = word
+        else:
+            current = candidate
+        while current and stringWidth(current, font_name, font_size) > max_width and len(current) > 1:
+            split_at = max(1, int(len(current) * max_width / stringWidth(current, font_name, font_size)))
+            lines.append(current[:split_at])
+            current = current[split_at:]
+    if current:
+        lines.append(current)
+    return lines or [""]
+
+
+def fit_pdf_list_layout(entries: list[dict], content_width: float, content_height: float) -> dict:
+    """Prefer one column and return the largest exact ReportLab font size that fits."""
+    gap = 2.5 * 72 / 25.4
+
+    def try_layout(font_size: float, columns: int) -> dict | None:
+        column_width = (content_width - gap * (columns - 1)) / columns
+        capacity = max(1, int(content_height // (font_size * 1.18)))
+        wrapped = [
+            _wrap_pdf_text(f"{entry['quantity']} {entry['name']}", "Helvetica", font_size, column_width)
+            for entry in entries
+        ]
+        column = 0
+        used = 0
+        positioned = []
+        for lines in wrapped:
+            if used and used + len(lines) > capacity:
+                column += 1
+                used = 0
+            if column >= columns or len(lines) > capacity:
+                return None
+            positioned.append((column, used, lines))
+            used += len(lines)
+        return {
+            "font_size": font_size,
+            "columns": columns,
+            "column_width": column_width,
+            "leading": font_size * 1.18,
+            "positioned": positioned,
+        }
+
+    # A second column is used only when one column cannot fit at a readable 6 pt.
+    columns = 1 if try_layout(6.0, 1) is not None else 2
+    font_size = 18.0
+    while font_size >= 3.0:
+        result = try_layout(font_size, columns)
+        if result is not None:
+            return result
+        font_size -= 0.25
+    return try_layout(3.0, columns) or {
+        "font_size": 3.0, "columns": columns, "column_width": content_width,
+        "leading": 3.54, "positioned": [],
+    }
+
+
+def draw_list_card(pdf, item: dict, x_mm: float, y_mm: float, card_width_mm: float,
+                   card_height_mm: float, bleed_mm: float) -> None:
+    from reportlab.lib.units import mm
+
+    cell_width_mm = card_width_mm + 2 * bleed_mm
+    cell_height_mm = card_height_mm + 2 * bleed_mm
+    pdf.saveState()
+    pdf.setFillColorRGB(1, 1, 1)
+    pdf.rect(x_mm * mm, y_mm * mm, cell_width_mm * mm, cell_height_mm * mm, fill=1, stroke=0)
+    trim_x = (x_mm + bleed_mm) * mm
+    trim_y = (y_mm + bleed_mm) * mm
+    trim_width = card_width_mm * mm
+    trim_height = card_height_mm * mm
+    margin = 4 * mm
+    gap = 2.5 * mm
+    content_width = trim_width - 2 * margin
+    title_y = trim_y + trim_height - 7 * mm
+    top_y = title_y - 8 * mm
+    bottom_y = trim_y + 4 * mm
+    layout = fit_pdf_list_layout(item.get("entries") or [], content_width, top_y - bottom_y)
+    title_size = min(18.0, max(9.0, layout["font_size"] * 1.25))
+    pdf.setFillColorRGB(0, 0, 0)
+    pdf.setFont("Helvetica-Bold", title_size)
+    title = str(item.get("title") or "Decklist")
+    while title_size > 6 and pdf.stringWidth(title, "Helvetica-Bold", title_size) > content_width:
+        title_size -= 0.5
+        pdf.setFont("Helvetica-Bold", title_size)
+    pdf.drawCentredString(trim_x + trim_width / 2, title_y, title)
+    pdf.setFont("Helvetica", layout["font_size"])
+    for column, start_line, lines in layout["positioned"]:
+        text_x = trim_x + margin + column * (layout["column_width"] + gap)
+        for offset, line in enumerate(lines):
+            pdf.drawString(text_x, top_y - (start_line + offset) * layout["leading"], line)
+    pdf.restoreState()
+
+
+def trim_custom_print_bleed(image):
+    """Recognize a black 1/8-inch bleed on a standard 2.75 x 3.75 upload."""
+    from PIL import ImageStat
+
+    if abs(image.width / image.height - 2.75 / 3.75) > 0.003:
+        return image
+    inset_x = round(image.width / 22)
+    inset_y = round(image.height / 30)
+    if min(inset_x, inset_y) < 1:
+        return image
+    # Require every discarded strip to be black; never crop colored artwork
+    # merely because its aspect ratio happens to match a print-ready card.
+    rgb = image.convert("RGB")
+    strips = (
+        (0, 0, image.width, inset_y),
+        (0, image.height - inset_y, image.width, image.height),
+        (0, inset_y, inset_x, image.height - inset_y),
+        (image.width - inset_x, inset_y, image.width, image.height - inset_y),
+    )
+    if any(max(ImageStat.Stat(rgb.crop(box)).extrema[channel][1]
+               for channel in range(3)) > 40 for box in strips):
+        return image
+    return image.crop((inset_x, inset_y, image.width - inset_x, image.height - inset_y))
+
+
+def is_custom_image_id(image_id: str) -> bool:
+    return image_id.startswith(("custom__", "local-"))
+
+
+@lru_cache(maxsize=256)
+def build_thumbnail_image(source_path: str, source_mtime_ns: int, custom_art: bool = False) -> bytes:
+    """Bound browsing decode/transfer costs without altering print sources."""
+    from PIL import Image, ImageOps
+
+    del source_mtime_ns  # Part of the cache key.
+    with Image.open(source_path) as opened:
+        image = ImageOps.exif_transpose(opened)
+        if custom_art:
+            image = trim_custom_print_bleed(image)
+        image.thumbnail((488, 680), Image.Resampling.LANCZOS)
+    output = io.BytesIO()
+    image.save(output, format="PNG", compress_level=3)
+    return output.getvalue()
+
+
+@lru_cache(maxsize=128)
+def build_preview_image(source_path: str, source_mtime_ns: int, custom_art: bool = False) -> bytes:
+    """Return the original display PNG without changing any card colors."""
+    from PIL import Image, ImageOps
+
+    del source_mtime_ns  # Included in the cache key so refreshed art invalidates the result.
+    source_data = Path(source_path).read_bytes()
+    if source_data.startswith(b"\x89PNG\r\n\x1a\n") and not custom_art:
+        return source_data
+
+    # Locally added print images may be JPEG, WebP, or another Pillow-supported
+    # format. Convert the decoded pixels to PNG without applying color filters.
+    with Image.open(io.BytesIO(source_data)) as opened:
+        image = ImageOps.exif_transpose(opened)
+        image.load()
+    if custom_art:
+        image = trim_custom_print_bleed(image)
+    output = io.BytesIO()
+    image.save(output, format="PNG", compress_level=3)
+    return output.getvalue()
+
+
 @lru_cache(maxsize=128)
 def build_print_image(
     source_path: str,
@@ -2476,6 +3619,7 @@ def build_print_image(
     card_height_mm: float,
     bleed_mm: float,
     output_format: str = "PNG",
+    custom_art: bool = False,
 ) -> bytes:
     """Normalize a card to trim size and extend its artwork through the bleed."""
     from PIL import Image, ImageDraw, ImageOps
@@ -2486,7 +3630,9 @@ def build_print_image(
 
     del source_mtime_ns  # Included in the cache key so refreshed art invalidates the result.
     with Image.open(source_path) as opened:
-        source = opened.convert("RGBA")
+        source = ImageOps.exif_transpose(opened).convert("RGBA")
+    if custom_art:
+        source = trim_custom_print_bleed(source)
 
     # Match devprint's calculateDpi/addBleedEdge sizing exactly: calculate an
     # average DPI from both source dimensions, round it, then cover-crop onto the
@@ -2553,16 +3699,9 @@ def build_print_image(
             )
             card.paste(fill, (rect_x, rect_y), mask)
 
-        # devprint blackens near-black pixels only inside these fixed pixel border
-        # bands before deciding whether to stretch or mirror the edge.
+        # Inspect the original edge colors without rewriting any pixels in the
+        # printable card face. Bleed preparation must not mute the artwork.
         pixels = card.load()
-        for y in range(card_height_px):
-            for x in range(card_width_px):
-                if not (y < 96 or y >= card_height_px - 400 or x < 48 or x >= card_width_px - 48):
-                    continue
-                r, g, b, a = pixels[x, y]
-                if r < 30 and g < 30 and b < 30:
-                    pixels[x, y] = (0, 0, 0, a)
 
         # Mirrored corner patches are sampled a few pixels in from the card and
         # can therefore pick up artwork that does not match the true corner.
@@ -2666,13 +3805,18 @@ def create_print_pdf(payload: dict, progress_callback=None) -> tuple[bytes, str,
     with JOBS_LOCK:
         job = JOBS.get(job_id)
     if not job:
-        raise ValueError("Fetch arts before creating a PDF.")
+        items = payload.get("print_items")
+        if not isinstance(items, list) or not items or not all(
+            isinstance(item, dict) and item.get("kind") == "list" for item in items
+        ):
+            raise ValueError("Fetch arts before creating a PDF with card images.")
+        job = {}
 
-    images = selected_image_paths(payload, job)
-    if not images:
-        raise ValueError("There are no selected images to print.")
+    print_items = selected_print_items(payload, job)
+    if not print_items:
+        raise ValueError("There are no selected cards to print.")
     if progress_callback:
-        progress_callback(2, f"Checking {len(images)} card(s)...")
+        progress_callback(2, f"Checking {len(print_items)} card(s)...")
 
     page_sizes_mm = {"letter": (215.9, 279.4), "a4": (210.0, 297.0)}
     page_size_name = str(payload.get("page_size") or "letter").casefold()
@@ -2697,7 +3841,7 @@ def create_print_pdf(payload: dict, progress_callback=None) -> tuple[bytes, str,
     if columns < 1 or rows < 1:
         raise ValueError("The card dimensions do not fit on the selected page.")
     per_page = columns * rows
-    pages = (len(images) + per_page - 1) // per_page
+    pages = (len(print_items) + per_page - 1) // per_page
 
     buffer = io.BytesIO()
     pdf = canvas.Canvas(buffer, pagesize=(page_width_mm * mm, page_height_mm * mm), pageCompression=1)
@@ -2705,7 +3849,9 @@ def create_print_pdf(payload: dict, progress_callback=None) -> tuple[bytes, str,
     grid_height_mm = rows * cell_height_mm
     origin_x_mm = (page_width_mm - grid_width_mm) / 2
     origin_y_mm = (page_height_mm - grid_height_mm) / 2
-    unique_sources = list(dict.fromkeys(images))
+    unique_sources = list(dict.fromkeys(
+        item["source"] for item in print_items if item.get("kind") == "image"
+    ))
 
     def prepare_source(source: Path) -> tuple[Path, bytes]:
         return (
@@ -2717,9 +3863,16 @@ def create_print_pdf(payload: dict, progress_callback=None) -> tuple[bytes, str,
                 card_height_mm,
                 bleed_mm,
                 "JPEG",
+                custom_art=source in custom_sources,
             ),
         )
 
+    custom_sources = {
+        Path(str(path)).expanduser()
+        for key in ("image_paths", "print_image_paths")
+        for image_id, path in (job.get(key) or {}).items()
+        if is_custom_image_id(image_id)
+    }
     worker_count = min(4, max(1, len(unique_sources)))
     prepared_images = {}
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
@@ -2734,21 +3887,25 @@ def create_print_pdf(payload: dict, progress_callback=None) -> tuple[bytes, str,
                 )
 
     for page_index in range(pages):
-        for local_index, source in enumerate(images[page_index * per_page : (page_index + 1) * per_page]):
+        for local_index, item in enumerate(print_items[page_index * per_page : (page_index + 1) * per_page]):
             column = local_index % columns
             row_from_top = local_index // columns
             x_mm = origin_x_mm + column * cell_width_mm
             y_mm = page_height_mm - origin_y_mm - (row_from_top + 1) * cell_height_mm
-            image_reader = ImageReader(io.BytesIO(prepared_images[source]))
-            pdf.drawImage(
-                image_reader,
-                x_mm * mm,
-                y_mm * mm,
-                width=cell_width_mm * mm,
-                height=cell_height_mm * mm,
-                preserveAspectRatio=False,
-                mask="auto",
-            )
+            if item.get("kind") == "list":
+                draw_list_card(pdf, item, x_mm, y_mm, card_width_mm, card_height_mm, bleed_mm)
+            else:
+                source = item["source"]
+                image_reader = ImageReader(io.BytesIO(prepared_images[source]))
+                pdf.drawImage(
+                    image_reader,
+                    x_mm * mm,
+                    y_mm * mm,
+                    width=cell_width_mm * mm,
+                    height=cell_height_mm * mm,
+                    preserveAspectRatio=False,
+                    mask="auto",
+                )
             if cut_lines and bleed_mm > 0:
                 trim_x = (x_mm + bleed_mm) * mm
                 trim_y = (y_mm + bleed_mm) * mm
@@ -2807,7 +3964,15 @@ def create_print_pdf(payload: dict, progress_callback=None) -> tuple[bytes, str,
     filename = core.safe_filename(str(payload.get("filename") or "cards")) or "cards"
     if not filename.casefold().endswith(".pdf"):
         filename += ".pdf"
-    return buffer.getvalue(), filename, len(images), pages
+    return buffer.getvalue(), filename, len(print_items), pages
+
+
+def pdf_disposition(filename: str) -> str:
+    # HTTP headers must not contain raw Unicode or control characters.
+    if filename.isascii() and filename.isprintable() and '"' not in filename and '\\' not in filename:
+        return f'attachment; filename="{filename}"'
+    encoded = urllib.parse.quote(filename, safe="")
+    return f"""attachment; filename="cards.pdf"; filename*=UTF-8''{encoded}"""
 
 
 def start_pdf_operation(payload: dict) -> str:
@@ -2904,23 +4069,6 @@ def unique_destination(folder: Path, filename: str) -> Path:
         counter += 1
 
 
-def preference_profile_state(settings: dict[str, str] | None = None) -> dict:
-    settings = settings or core.load_settings()
-    profiles = core.load_preference_profiles()
-    active = core.resolve_preference_profile_name(
-        settings.get(core.PREFERENCE_PROFILE_SETTING),
-        profiles,
-    )
-    return {
-        "preference_profiles": list(profiles),
-        "preference_profile": active,
-        "use_saved_preferences": core.coerce_setting_bool(
-            settings.get(core.USE_SAVED_PREFERENCES_SETTING),
-            core.DEFAULT_USE_SAVED_PREFERENCES,
-        ),
-    }
-
-
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -2938,14 +4086,7 @@ class Handler(BaseHTTPRequestHandler):
                     "settings": {
                         "cache_dir": settings.get("cache_dir", str(core.DEFAULT_CACHE_DIR)),
                         "export_parent": settings.get("export_parent", str(core.DEFAULT_EXPORT_PARENT)),
-                        "use_saved_preferences": core.coerce_setting_bool(
-                            settings.get(core.USE_SAVED_PREFERENCES_SETTING),
-                            core.DEFAULT_USE_SAVED_PREFERENCES,
-                        ),
-                        "preference_profiles": core.preference_profile_names(),
-                        "preference_profile": core.resolve_preference_profile_name(
-                            settings.get(core.PREFERENCE_PROFILE_SETTING),
-                        ),
+                        "highlight_double_sided": core.coerce_setting_bool(settings.get("highlight_double_sided"), False),
                         "update_scryfall_images": core.coerce_setting_bool(
                             settings.get(core.UPDATE_SCRYFALL_IMAGES_SETTING),
                             core.DEFAULT_UPDATE_SCRYFALL_IMAGES,
@@ -2954,6 +4095,20 @@ class Handler(BaseHTTPRequestHandler):
                             settings.get(core.ART_PREFERENCE_CATEGORIES_SETTING),
                             settings,
                         ),
+                        "use_category_priority": core.coerce_setting_bool(
+                            settings.get(core.USE_CATEGORY_PRIORITY_SETTING),
+                            core.DEFAULT_USE_CATEGORY_PRIORITY,
+                        ),
+                        "excluded_set_codes": core.normalize_excluded_set_codes(
+                            settings.get(core.EXCLUDED_SET_CODES_SETTING)
+                        ),
+                        "hide_foil_only": core.coerce_setting_bool(
+                            settings.get(core.HIDE_FOIL_ONLY_SETTING),
+                            core.DEFAULT_HIDE_FOIL_ONLY,
+                        ),
+                        "available_sets": [
+                            {"code": "lea", "name": "Limited Edition Alpha"},
+                        ],
                         "ignore_basics": core.coerce_setting_bool(
                             settings.get(core.IGNORE_BASICS_SETTING),
                             core.DEFAULT_IGNORE_BASICS,
@@ -2992,7 +4147,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_bytes(
                     pdf_data,
                     "application/pdf",
-                    {"Content-Disposition": f'attachment; filename="{filename}"'},
+                    {"Content-Disposition": pdf_disposition(filename)},
                 )
                 with OPERATIONS_LOCK:
                     if operation_id in OPERATIONS:
@@ -3007,7 +4162,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         try:
             payload = self.read_json()
-            if self.path == "/api/fetch":
+            if self.path == "/api/parse-print-lists":
+                self.send_json({"ok": True, "decks": parse_print_lists(payload)})
+            elif self.path == "/api/fetch":
                 job_id = start_fetch_job(payload)
                 self.send_json({"ok": True, "job_id": job_id})
             elif self.path == "/api/prepare-selected":
@@ -3016,6 +4173,10 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/start-pdf":
                 operation_id = start_pdf_operation(payload)
                 self.send_json({"ok": True, "operation_id": operation_id})
+            elif self.path == "/api/add-print-images":
+                self.send_json({"ok": True, **add_print_images(payload)})
+            elif self.path == "/api/import-custom-art":
+                self.send_json({"ok": True, **import_custom_art(payload)})
             elif self.path == "/api/export":
                 self.send_json({"ok": True, **export_selected(payload)})
             elif self.path == "/api/print-pdf":
@@ -3023,57 +4184,52 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_bytes(
                     pdf_data,
                     "application/pdf",
-                    {"Content-Disposition": f'attachment; filename="{filename}"', "X-Card-Count": str(card_count), "X-Page-Count": str(page_count)},
+                    {"Content-Disposition": pdf_disposition(filename), "X-Card-Count": str(card_count), "X-Page-Count": str(page_count)},
                 )
-            elif self.path == "/api/preferences":
-                profile = core.resolve_preference_profile_name(payload.get("profile"))
-                preferences = core.load_preferences(profile)
-                saved = 0
-                for choice in payload.get("choices") or []:
-                    name = str(choice.get("name") or "")
-                    preference_id = str(choice.get("preference_id") or "")
-                    if name and preference_id:
-                        preferences[core.normalize_name(name)] = preference_id
-                        saved += 1
-                core.save_preferences(preferences, profile)
-                settings = core.load_settings()
-                settings[core.PREFERENCE_PROFILE_SETTING] = profile
-                core.save_settings(settings)
-                self.send_json({"ok": True, "saved": saved, "profile": profile})
-            elif self.path == "/api/preference-profiles":
-                settings = core.load_settings()
-                active = core.resolve_preference_profile_name(
-                    payload.get("profile") or settings.get(core.PREFERENCE_PROFILE_SETTING)
-                )
-                action = str(payload.get("action") or "configure").casefold()
-                if action == "create":
-                    active = core.create_preference_profile(payload.get("name"))
-                elif action == "rename":
-                    active = core.rename_preference_profile(active, payload.get("name"))
-                elif action == "delete":
-                    active = core.delete_preference_profile(active)
-                elif action not in {"select", "configure"}:
-                    raise ValueError("Unknown preference-profile action.")
-                enabled = core.coerce_setting_bool(
-                    payload.get("enabled"),
-                    core.coerce_setting_bool(
-                        settings.get(core.USE_SAVED_PREFERENCES_SETTING),
-                        core.DEFAULT_USE_SAVED_PREFERENCES,
-                    ),
-                )
-                settings[core.PREFERENCE_PROFILE_SETTING] = active
-                settings[core.USE_SAVED_PREFERENCES_SETTING] = "true" if enabled else "false"
-                core.save_settings(settings)
-                self.send_json({"ok": True, **preference_profile_state(settings)})
             elif self.path == "/api/category-preferences":
                 settings = core.load_settings()
                 categories = core.normalize_art_preference_categories(
                     payload.get("art_preference_categories"),
                     settings,
                 )
+                use_category_priority = core.coerce_setting_bool(
+                    payload.get("use_category_priority"),
+                    core.coerce_setting_bool(
+                        settings.get(core.USE_CATEGORY_PRIORITY_SETTING),
+                        core.DEFAULT_USE_CATEGORY_PRIORITY,
+                    ),
+                )
                 settings[core.ART_PREFERENCE_CATEGORIES_SETTING] = json.dumps(categories)
+                settings[core.USE_CATEGORY_PRIORITY_SETTING] = (
+                    "true" if use_category_priority else "false"
+                )
                 core.save_settings(settings)
-                self.send_json({"ok": True, "art_preference_categories": categories})
+                self.send_json({
+                    "ok": True,
+                    "art_preference_categories": categories,
+                    "use_category_priority": use_category_priority,
+                })
+            elif self.path == "/api/set-filters":
+                settings = core.load_settings()
+                excluded_set_codes = core.normalize_excluded_set_codes(
+                    payload.get("excluded_set_codes")
+                )
+                hide_foil_only = core.coerce_setting_bool(
+                    payload.get("hide_foil_only"),
+                    core.coerce_setting_bool(
+                        settings.get(core.HIDE_FOIL_ONLY_SETTING),
+                        core.DEFAULT_HIDE_FOIL_ONLY,
+                    ),
+                )
+                settings["highlight_double_sided"] = "true" if core.coerce_setting_bool(payload.get("highlight_double_sided"), core.coerce_setting_bool(settings.get("highlight_double_sided"), False)) else "false"
+                settings[core.EXCLUDED_SET_CODES_SETTING] = json.dumps(excluded_set_codes)
+                settings[core.HIDE_FOIL_ONLY_SETTING] = "true" if hide_foil_only else "false"
+                core.save_settings(settings)
+                self.send_json({
+                    "ok": True,
+                    "excluded_set_codes": excluded_set_codes,
+                    "hide_foil_only": hide_foil_only,
+                })
             else:
                 self.send_json({"ok": False, "error": "Not found."}, HTTPStatus.NOT_FOUND)
         except Exception as exc:
@@ -3089,16 +4245,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         path = Path(str((job.get("image_paths") or {}).get(image_id, ""))).expanduser()
-        if not path.exists():
+        if not path.is_file():
             self.send_error(404)
             return
-        data = path.read_bytes()
-        self.send_response(200)
-        self.send_header("Content-Type", "image/png")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "private, max-age=86400")
-        self.end_headers()
-        self.wfile.write(data)
+        builder = build_thumbnail_image if query.get("thumbnail") == ["1"] else build_preview_image
+        data = builder(str(path), path.stat().st_mtime_ns, is_custom_image_id(image_id))
+        # Only timestamped URLs are reusable; the source may change after import.
+        cache_control = "private, max-age=86400" if query.get("mtime") == [str(path.stat().st_mtime_ns)] else "no-store"
+        self.send_bytes(data, "image/png", {"Cache-Control": cache_control})
 
     def send_print_image(self, parsed) -> None:
         query = urllib.parse.parse_qs(parsed.query)
@@ -3120,10 +4274,12 @@ class Handler(BaseHTTPRequestHandler):
         }
         try:
             card_width_mm = _bounded_float(values, "card_width_mm", 63.0, 20.0, 200.0)
+            require_print_upscale(job, image_id, source)
             card_height_mm = _bounded_float(values, "card_height_mm", 88.0, 20.0, 200.0)
             bleed_mm = _bounded_float(values, "bleed_mm", 1.5, 0.0, 10.0)
             data = build_print_image(
-                str(source), source.stat().st_mtime_ns, card_width_mm, card_height_mm, bleed_mm
+                str(source), source.stat().st_mtime_ns, card_width_mm, card_height_mm, bleed_mm,
+                custom_art=is_custom_image_id(image_id),
             )
         except Exception as exc:
             self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)

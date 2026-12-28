@@ -9,6 +9,8 @@ let mainWindow = null;
 let backendProcess = null;
 let backendPort = null;
 let ownsBackend = false;
+let startupWindow = null;
+let installingUpdate = false;
 
 function requestOk(port) {
   return new Promise((resolve) => {
@@ -147,10 +149,51 @@ async function createWindow() {
   await mainWindow.loadURL(`http://127.0.0.1:${backendPort}/`);
 }
 
-app.whenReady().then(createWindow).catch((error) => {
+async function startApplication() {
+  if (app.isPackaged && process.platform === "win32") {
+    startupWindow = new BrowserWindow({
+      width: 480, height: 220, resizable: false, autoHideMenuBar: true,
+      backgroundColor: "#081018", title: "MTG Art Picker — Starting",
+      webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+    });
+    startupWindow.removeMenu();
+    await startupWindow.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(
+      '<html><body style="background:#081018;color:#e5edf5;font:16px system-ui;padding:24px"><h2>MTG Art Picker</h2><p id="status">Starting…</p></body></html>'
+    ));
+    const status = (message) => {
+      if (!startupWindow || startupWindow.isDestroyed()) return;
+      startupWindow.webContents.executeJavaScript(`document.getElementById("status").textContent = ${JSON.stringify(message)}`).catch(() => {});
+    };
+    try {
+      const { autoUpdater } = require("electron-updater");
+      const { updateOnStartup } = require("./updater");
+      const installEvents = require("electron").autoUpdater;
+      installEvents.on("before-quit-for-update", () => { installingUpdate = true; });
+      if (await updateOnStartup({ updater: autoUpdater, installEvents, status })) return;
+    } catch (error) {
+      console.warn("Updater unavailable:", error.message);
+    }
+    status("Opening your art picker…");
+  }
+  await createWindow();
+  if (startupWindow && !startupWindow.isDestroyed()) startupWindow.destroy();
+  startupWindow = null;
+}
+
+const hasInstanceLock = app.requestSingleInstanceLock();
+if (!hasInstanceLock) app.quit();
+else app.whenReady().then(startApplication).catch((error) => {
   dialog.showErrorBox("MTG Art Picker could not start", error.stack || String(error));
   stopOwnedBackend();
   app.quit();
 });
-app.on("window-all-closed", () => app.quit());
+app.on("second-instance", () => {
+  const window = mainWindow || startupWindow;
+  if (window && !window.isDestroyed()) {
+    if (window.isMinimized()) window.restore();
+    window.show();
+    window.focus();
+  }
+});
+app.on("window-all-closed", () => { if (!installingUpdate) app.quit(); });
 app.on("before-quit", stopOwnedBackend);

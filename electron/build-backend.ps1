@@ -9,7 +9,17 @@ try {
         throw "Backend build dependencies are incomplete. Install Pillow and ReportLab in the selected build Python environment."
     }
 
-    & $python -m PyInstaller `
+    # Some Python distributions ship SSL policy data beside ssl.py. Frozen
+    # builds must retain it: SSLContext construction reads it even for urllib
+    # openers used to download card images.
+    $sslPolicyPath = & $python -c "import pathlib, ssl; print(pathlib.Path(ssl.__file__).with_name('codex-rejected-cas.pem'))"
+    if ($LASTEXITCODE -ne 0) { throw "Could not locate Python SSL policy data." }
+    $sslDataArgs = @()
+    if (Test-Path -LiteralPath $sslPolicyPath) {
+        $sslDataArgs = @("--add-data", "$sslPolicyPath;.")
+    }
+
+    & $python -m PyInstaller @sslDataArgs `
         --noconfirm `
         --clean `
         --onedir `

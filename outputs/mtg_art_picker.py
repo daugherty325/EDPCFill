@@ -1,10 +1,14 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import json
+import gzip
+import io
 import os
 import queue
 import re
 import shutil
+import sqlite3
+import tempfile
 import threading
 import time
 import urllib.error
@@ -60,10 +64,18 @@ DEFAULT_HIDE_FOREIGN_ARTS = False
 HIDE_LIST_ARTS_SETTING = "hide_list_arts"
 DEFAULT_HIDE_LIST_ARTS = False
 ART_PREFERENCE_CATEGORIES_SETTING = "art_preference_categories"
+USE_CATEGORY_PRIORITY_SETTING = "use_category_priority"
+DEFAULT_USE_CATEGORY_PRIORITY = True
+EXCLUDED_SET_CODES_SETTING = "excluded_set_codes"
+HIDE_FOIL_ONLY_SETTING = "hide_foil_only"
+DEFAULT_HIDE_FOIL_ONLY = False
 ART_PREFERENCE_CATEGORY_KEYS = (
     "custom_art",
+    "non_paper",
+    "memorabilia",
     "borderless",
     "extended_art",
+    "white_border",
     "old_border",
     "new_border",
     "foreign",
@@ -73,6 +85,7 @@ ART_PREFERENCE_CATEGORY_KEYS = (
 DEFAULT_ART_PREFERENCE_CATEGORIES = tuple(
     {"key": key, "enabled": True} for key in ART_PREFERENCE_CATEGORY_KEYS
 )
+DEFAULT_EXCLUDED_SET_CODES: tuple[str, ...] = ()
 IGNORE_BASICS_SETTING = "ignore_basics"
 DEFAULT_IGNORE_BASICS = False
 SCRYFALL_NAMED_URL = "https://api.scryfall.com/cards/named"
@@ -120,6 +133,8 @@ class DeckEntry:
     quantity: int
     requested_set_code: str = ""
     requested_collector_number: str = ""
+    source_line: str = ""
+    section: str = "mainboard"
 
 
 @dataclass
@@ -138,7 +153,9 @@ class ArtOption:
     preview_url: str = ""
     preference_key: str = ""
     preference_categories: tuple[str, ...] = ()
+    foil_only: bool = False
     selected: bool = False
+    is_double_sided: bool = False
 
     @property
     def label(self) -> str:
@@ -161,6 +178,8 @@ class CardSlot:
     options: list[ArtOption]
     current_index: int = 0
     requested_printing_missing: bool = False
+    filters_bypassed: bool = False
+    is_double_sided: bool = False
 
     @property
     def current(self) -> ArtOption | None:
@@ -170,6 +189,7 @@ class CardSlot:
 
 
 def parse_deck_line(line: str) -> DeckEntry | None:
+    source_line = line.strip()
     line = line.strip()
     if not line:
         return None
@@ -187,11 +207,13 @@ def parse_deck_line(line: str) -> DeckEntry | None:
         quantity = int(match.group("quantity"))
         line = match.group("name").strip()
 
-    line = re.sub(r"\s+\*[A-Z]+\*\s*$", "", line, flags=re.IGNORECASE).strip()
+    # Export annotations follow the printing, so remove them before parsing it.
+    # Handle both orders, e.g. "311 *F* [Front]" and "311 [Front] *F*".
+    line = re.sub(r"(?:\s+(?:\[[^\]]+\]|\*[A-Z]+\*))+\s*$", "", line, flags=re.IGNORECASE).strip()
     requested_set_code = ""
     requested_collector_number = ""
     printing_match = re.search(
-        r"\s+\((?P<set>[A-Za-z0-9]{2,8})\)\s+(?P<number>[A-Za-z0-9][A-Za-z0-9\-_.]*[A-Za-z0-9]?)\s*$",
+        r"\s+\((?P<set>[A-Za-z0-9]{2,8})\)\s+(?P<number>[A-Za-z0-9][A-Za-z0-9\-_.★]*)\s*$",
         line,
     )
     if printing_match:
@@ -208,7 +230,23 @@ def parse_deck_line(line: str) -> DeckEntry | None:
         quantity=quantity,
         requested_set_code=requested_set_code,
         requested_collector_number=requested_collector_number,
+        source_line=source_line,
     )
+
+
+def deck_section_heading(line: str) -> str | None:
+    """Return a printable deck section for a heading, or an empty marker for a category heading."""
+    normalized = re.sub(r"^=+\s*|\s*=+$", "", line.strip()).strip().lower().rstrip(":")
+    normalized = re.sub(r"\s*\(\d+\)\s*$", "", normalized).strip()
+    if normalized not in SECTION_NAMES:
+        return None
+    if normalized == "sideboard":
+        return "sideboard"
+    if normalized == "maybeboard":
+        return "maybeboard"
+    if normalized in {"deck", "mainboard"}:
+        return "mainboard"
+    return ""
 
 
 def normalize_name(name: str) -> str:
@@ -248,9 +286,16 @@ def normalize_collector_number(number: str) -> str:
 
 def parse_deck_list(deck_text: str) -> list[DeckEntry]:
     entries: list[DeckEntry] = []
+    current_section = "mainboard"
     for line in deck_text.splitlines():
+        heading = deck_section_heading(line)
+        if heading is not None:
+            if heading:
+                current_section = heading
+            continue
         entry = parse_deck_line(line)
         if entry is not None:
+            entry.section = current_section
             # Each input line is an independently selectable picker slot. Keeping
             # duplicate names separate also preserves the decklist's print order.
             entries.append(entry)
@@ -467,8 +512,30 @@ def normalize_art_preference_categories(
     return [{"key": key, "enabled": enabled_by_key[key]} for key in order]
 
 
+def normalize_excluded_set_codes(value: object) -> list[str]:
+    parsed = value
+    if isinstance(parsed, str):
+        try:
+            parsed = json.loads(parsed)
+        except json.JSONDecodeError:
+            parsed = re.split(r"[,\s]+", parsed)
+    if not isinstance(parsed, (list, tuple, set)):
+        parsed = DEFAULT_EXCLUDED_SET_CODES
+    normalized: list[str] = []
+    for item in parsed:
+        code = re.sub(r"[^a-z0-9]", "", str(item).casefold())
+        if code and code not in normalized:
+            normalized.append(code)
+    return normalized
+
+
 def art_preference_categories_for_card(card: dict) -> tuple[str, ...]:
     categories: list[str] = []
+    games = card.get("games") or []
+    if games and "paper" not in games:
+        categories.append("non_paper")
+    if str(card.get("set_type") or "").casefold() == "memorabilia":
+        categories.append("memorabilia")
     border_color = str(card.get("border_color") or "").casefold()
     frame_effects = {str(value).casefold() for value in (card.get("frame_effects") or [])}
     frame = str(card.get("frame") or "").casefold()
@@ -476,6 +543,8 @@ def art_preference_categories_for_card(card: dict) -> tuple[str, ...]:
         categories.append("borderless")
     elif "extendedart" in frame_effects:
         categories.append("extended_art")
+    elif border_color == "white":
+        categories.append("white_border")
     elif frame in {"1993", "1997"}:
         categories.append("old_border")
     else:
@@ -489,20 +558,45 @@ def art_preference_categories_for_card(card: dict) -> tuple[str, ...]:
     return tuple(categories)
 
 
+def is_foil_only_print(card: dict) -> bool:
+    finishes = {str(value).casefold() for value in (card.get("finishes") or [])}
+    if finishes:
+        return "nonfoil" not in finishes and bool(finishes & {"foil", "etched"})
+    return bool(card.get("foil")) and not bool(card.get("nonfoil"))
+
+
 def filter_and_sort_art_options(
     options: list[ArtOption],
     sort_order: str = "oldest",
     preference_categories: object = None,
+    excluded_set_codes: object = None,
+    hide_foil_only: bool = False,
+    use_category_priority: bool = True,
+    requested_set_code: str = "",
+    requested_collector_number: str = "",
 ) -> list[ArtOption]:
     categories = normalize_art_preference_categories(preference_categories)
+    excluded_sets = set(normalize_excluded_set_codes(excluded_set_codes))
     enabled = {str(item["key"]): bool(item["enabled"]) for item in categories}
     priority = {str(item["key"]): index for index, item in enumerate(categories)}
     visible = [
         option
         for option in options
-        if all(enabled.get(category, True) for category in option.preference_categories)
+        if option.set_code.casefold() not in excluded_sets
+        and not (hide_foil_only and option.foil_only)
+        and (
+            (
+                bool(requested_set_code and requested_collector_number)
+                and option.set_code.casefold() == requested_set_code.casefold()
+                and normalize_collector_number(option.collector_number)
+                == normalize_collector_number(requested_collector_number)
+            )
+            or all(enabled.get(category, True) for category in option.preference_categories)
+        )
     ]
     sorted_within_categories = sort_art_options(visible, sort_order)
+    if not use_category_priority:
+        return sorted_within_categories
     fallback = len(priority)
     sorted_within_categories.sort(
         key=lambda option: min(
@@ -513,8 +607,53 @@ def filter_and_sort_art_options(
     return sorted_within_categories
 
 
-def is_allowed_scryfall_print(card: dict) -> bool:
-    return "paper" in (card.get("games") or [])
+def filter_art_options_with_fallback(
+    options: list[ArtOption],
+    sort_order: str = "oldest",
+    preference_categories: object = None,
+    excluded_set_codes: object = None,
+    hide_foil_only: bool = False,
+    use_category_priority: bool = True,
+    requested_set_code: str = "",
+    requested_collector_number: str = "",
+) -> tuple[list[ArtOption], bool]:
+    filtered = filter_and_sort_art_options(
+        options,
+        sort_order=sort_order,
+        preference_categories=preference_categories,
+        excluded_set_codes=excluded_set_codes,
+        hide_foil_only=hide_foil_only,
+        use_category_priority=use_category_priority,
+        requested_set_code=requested_set_code,
+        requested_collector_number=requested_collector_number,
+    )
+    if filtered or not options:
+        return filtered, False
+
+    fallback_categories = [
+        {"key": item["key"], "enabled": True}
+        for item in normalize_art_preference_categories(preference_categories)
+    ]
+    fallback = filter_and_sort_art_options(
+        options,
+        sort_order=sort_order,
+        preference_categories=fallback_categories,
+        excluded_set_codes=(),
+        hide_foil_only=False,
+        use_category_priority=use_category_priority,
+        requested_set_code=requested_set_code,
+        requested_collector_number=requested_collector_number,
+    )
+    return fallback, True
+
+
+def is_double_sided_card(card: dict) -> bool:
+    # Split/adventure/flip cards have multiple faces on one physical side.
+    # Meld components have a shared back even though their record has one image.
+    return card.get("layout") in {
+        "transform", "modal_dfc", "double_faced_token", "reversible_card", "meld",
+    } or sum(bool((face.get("image_uris") or {}).get("png"))
+             for face in card.get("card_faces") or []) > 1
 
 
 def is_foreign_scryfall_print(card: dict) -> bool:
@@ -534,12 +673,10 @@ def is_promo_scryfall_print(card: dict) -> bool:
 
 def is_art_series_print(card: dict) -> bool:
     set_name = str(card.get("set_name") or "").casefold()
-    set_type = str(card.get("set_type") or "").casefold()
     layout = str(card.get("layout") or "").casefold()
     type_line = str(card.get("type_line") or "").casefold()
     return (
         layout == "art_series"
-        or set_type == "memorabilia"
         or "art series" in set_name
         or type_line == "card"
     )
@@ -558,6 +695,9 @@ class ScryfallClient:
         self.last_request_at = 0.0
         self._bulk_cards: list[dict] | None = None
         self._bulk_index: dict[str, list[dict]] | None = None
+        self._bulk_matches: dict[str, list[dict]] = {}
+        self._bulk_source_signature = None
+        self._bulk_lookup_lock = threading.Lock()
 
     def _custom_art_options(self, card_name: str) -> list[ArtOption]:
         """Find app-local art and art stored beside the selected cache folder."""
@@ -592,23 +732,6 @@ class ScryfallClient:
             self._upscale_sources([option.cache_path for option in custom_options], status_callback)
 
         if not force_refresh:
-            if custom_options:
-                cached_options = self._cached_options(
-                    card_name,
-                    status_callback,
-                    hide_promos=hide_promos,
-                    hide_foreign=hide_foreign,
-                    hide_list=hide_list,
-                    use_bulk=False,
-                    include_uncached=defer_images,
-                )
-                if cached_options:
-                    status_callback(f"Using cached and custom art for {card_name}")
-                    cached_options.extend(custom_options)
-                    return cached_options
-                status_callback(f"Using custom art for {card_name}")
-                return custom_options
-
             cached_options = self._cached_options(
                 card_name,
                 status_callback,
@@ -619,6 +742,7 @@ class ScryfallClient:
             )
             if cached_options:
                 status_callback(f"Using cached art for {card_name}")
+                cached_options.extend(custom_options)
                 return cached_options
             status_callback(f"No cached art found for {card_name}. Checking Scryfall.")
         else:
@@ -651,7 +775,7 @@ class ScryfallClient:
         if not oracle_id:
             return custom_options
 
-        metadata_path = self.metadata_dir / f"{oracle_id}.json"
+        metadata_path = self._printings_cache_path(card_name)
         metadata_path.write_text(json.dumps(cards, indent=2), encoding="utf-8")
 
         options = self._options_from_cards(
@@ -669,18 +793,21 @@ class ScryfallClient:
         return options
 
     def _recent_refresh(self, card_name: str) -> tuple[list[dict], str]:
-        exact = self._get_cached_exact_card(card_name)
-        oracle_id = str(exact.get("oracle_id") or "")
-        if not oracle_id:
-            return [], ""
-        metadata_path = self.metadata_dir / f"{oracle_id}.json"
+        # Older oracle-keyed caches can contain only one of several same-name
+        # tokens. Never treat them as a complete, recent name search.
+        metadata_path = self._printings_cache_path(card_name)
         try:
             age = time.time() - metadata_path.stat().st_mtime
         except OSError:
             return [], ""
         if age < 0 or age > REFRESH_CACHE_MAX_AGE_SECONDS:
             return [], ""
-        return self._load_cards_metadata(metadata_path), oracle_id
+        cards = self._load_cards_metadata(metadata_path)
+        return cards, str(cards[0].get("oracle_id") or "") if cards else ""
+
+    def _printings_cache_path(self, card_name: str) -> Path:
+        cache_key = safe_filename(normalize_name(card_name)).replace(" ", "_")
+        return self.metadata_dir / f"printings_v2_{cache_key}.json"
 
     def _cached_options(
         self,
@@ -708,29 +835,37 @@ class ScryfallClient:
         )
 
     def _get_cached_cards(self, card_name: str, status_callback, use_bulk: bool = True) -> tuple[list[dict], str]:
-        oracle_id = ""
+        cards = self._load_cards_metadata(self._printings_cache_path(card_name))
+        oracle_id = str(cards[0].get("oracle_id") or "") if cards else ""
         exact = self._get_cached_exact_card(card_name)
-        if exact:
+        if exact and not oracle_id:
             oracle_id = str(exact.get("oracle_id") or "")
 
-        if oracle_id:
+        if oracle_id and not cards:
             cards = self._load_cards_metadata(self.metadata_dir / f"{oracle_id}.json")
-            if cards:
-                return cards, oracle_id
-
         if not use_bulk:
-            return [], oracle_id
-
-        cards = self._cards_from_cached_bulk(card_name, status_callback)
-        if cards:
-            oracle_id = str(cards[0].get("oracle_id") or oracle_id)
-            if oracle_id:
-                metadata_cards = self._load_cards_metadata(self.metadata_dir / f"{oracle_id}.json")
-                if metadata_cards:
-                    return metadata_cards, oracle_id
             return cards, oracle_id
+        bulk_cards = self._cards_from_cached_bulk(card_name, status_callback)
+        if bulk_cards:
+            # Keep API-only/newer records, but let current bulk records update matching IDs.
+            merged = {card.get("id"): card for card in cards if card.get("id")}
+            merged.update({card["id"]: card for card in bulk_cards})
+            cards = sorted(merged.values(), key=lambda item: (item.get("released_at") or "", item.get("set") or ""))
+            oracle_id = str(cards[0].get("oracle_id") or oracle_id)
+            self._printings_cache_path(card_name).write_text(json.dumps(cards), encoding="utf-8")
+        return cards, oracle_id
 
-        return [], oracle_id
+    def prepare_bulk_cache(self, status_callback, force_refresh: bool = False) -> None:
+        """Check once per day rather than refreshing every card through search."""
+        bulk_path = self.bulk_dir / BULK_DEFAULT_CARDS_NAME
+        meta_path = self.bulk_dir / BULK_DEFAULT_CARDS_META_NAME
+        if not force_refresh and bulk_path.exists() and meta_path.exists():
+            if time.time() - meta_path.stat().st_mtime < 24 * 60 * 60:
+                return
+        try:
+            self._refresh_bulk_file(bulk_path, meta_path, status_callback)
+        except Exception as exc:
+            status_callback(f"Could not update Scryfall bulk data: {exc}. Using available cached listings.")
 
     def _get_cached_exact_card(self, card_name: str) -> dict:
         cache_key = safe_filename(normalize_name(card_name)).replace(" ", "_")
@@ -753,24 +888,146 @@ class ScryfallClient:
         return data if isinstance(data, list) else []
 
     def _cards_from_cached_bulk(self, card_name: str, status_callback) -> list[dict]:
-        if self._bulk_cards is None or self._bulk_index is None:
-            bulk_path = self.bulk_dir / BULK_DEFAULT_CARDS_NAME
-            if not bulk_path.exists():
-                return []
-            status_callback("Loading cached Scryfall bulk data")
-            try:
-                with bulk_path.open("r", encoding="utf-8") as handle:
-                    data = json.load(handle)
-            except (OSError, json.JSONDecodeError):
-                return []
-            if not isinstance(data, list):
-                return []
-            self._bulk_cards = data
-            self._bulk_index = self._build_bulk_index(data)
-
         key = normalize_name(card_name)
-        cards = self._bulk_index.get(key, []) if self._bulk_index else []
-        return sorted(cards, key=lambda item: (item.get("released_at") or "", item.get("set") or ""))
+        bulk_path = self.bulk_dir / BULK_DEFAULT_CARDS_NAME
+        if not bulk_path.exists():
+            return []
+        with self._bulk_lookup_lock:
+            try:
+                stat = bulk_path.stat()
+                signature = f"1:{stat.st_size}:{stat.st_mtime_ns}"
+                if signature != self._bulk_source_signature:
+                    self._bulk_matches.clear()
+                    self._bulk_source_signature = signature
+                if key in self._bulk_matches:
+                    return self._bulk_matches[key]
+                database_path = self._ensure_bulk_lookup(bulk_path, signature, status_callback)
+                connection = sqlite3.connect(database_path)
+                try:
+                    rows = connection.execute(
+                        "SELECT cards.payload FROM names JOIN cards ON cards.id = names.card_id WHERE names.name = ?",
+                        (key,),
+                    )
+                    cards = [json.loads(row[0]) for row in rows]
+                finally:
+                    connection.close()
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                status_callback(f"Cached Scryfall lookup unavailable: {exc}")
+                return []
+            cards.sort(key=lambda item: (item.get("released_at") or "", item.get("set") or ""))
+            self._bulk_matches[key] = cards
+            return cards
+
+    def _ensure_bulk_lookup(self, bulk_path: Path, signature: str, status_callback) -> Path:
+        database_path = self.bulk_dir / "default_cards_lookup.sqlite3"
+        if database_path.exists():
+            connection = sqlite3.connect(database_path)
+            try:
+                if connection.execute("SELECT signature FROM source").fetchone() == (signature,):
+                    return database_path
+            except sqlite3.Error:
+                pass
+            finally:
+                connection.close()
+
+        status_callback("Building cached Scryfall lookup index (once per bulk update)")
+        with tempfile.NamedTemporaryFile(dir=self.bulk_dir, suffix=".sqlite3", delete=False) as handle:
+            temporary_path = Path(handle.name)
+        connection = sqlite3.connect(temporary_path)
+        try:
+            # This is a disposable derived cache; publish it only after a complete scan.
+            connection.execute("PRAGMA journal_mode=OFF")
+            connection.execute("PRAGMA synchronous=OFF")
+            connection.execute("PRAGMA cache_size=-8192")
+            connection.executescript(
+                "CREATE TABLE source (signature TEXT);"
+                "CREATE TABLE cards (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);"
+                "CREATE TABLE names (name TEXT, card_id INTEGER, PRIMARY KEY(name, card_id)) WITHOUT ROWID;"
+            )
+            for card in self._iter_bulk_cards(bulk_path, status_callback):
+                if not card.get("id"):
+                    continue
+                row = connection.execute("INSERT INTO cards(payload) VALUES (?)", (json.dumps(card, ensure_ascii=False, separators=(",", ":")),))
+                names = [card.get("name") or "", card.get("printed_name") or ""]
+                for face in card.get("card_faces") or []:
+                    names.extend([face.get("name") or "", face.get("printed_name") or ""])
+                keys = {normalize_name(name) for name in names} - {""}
+                connection.executemany("INSERT INTO names VALUES (?, ?)", [(key, row.lastrowid) for key in keys])
+            stat = bulk_path.stat()
+            if signature != f"1:{stat.st_size}:{stat.st_mtime_ns}":
+                raise ValueError("Scryfall bulk data changed while indexing; retry the lookup.")
+            connection.execute("INSERT INTO source VALUES (?)", (signature,))
+            connection.commit()
+            connection.close()
+            temporary_path.replace(database_path)
+            status_callback("Cached Scryfall lookup index ready")
+            return database_path
+        finally:
+            connection.close()
+            temporary_path.unlink(missing_ok=True)
+
+    def _iter_bulk_cards(self, bulk_path: Path, status_callback):
+        """Decode one record at a time instead of allocating the entire bulk DB."""
+        decoder = json.JSONDecoder()
+        size = bulk_path.stat().st_size
+        consumed = 0
+        last_report = -1
+        with bulk_path.open("r", encoding="utf-8") as handle:
+            buffer = ""
+            position = 0
+            eof = False
+
+            def refill():
+                nonlocal buffer, position, eof, consumed, last_report
+                chunk = handle.read(64 * 1024)
+                eof = not chunk
+                buffer = buffer[position:] + chunk
+                position = 0
+                if len(buffer) > 16 * 1024 * 1024:
+                    raise ValueError("Oversized or corrupt record in Scryfall bulk data.")
+                consumed += len(chunk.encode("utf-8"))
+                percent = min(100, consumed * 100 // max(1, size))
+                if percent >= last_report + 5:
+                    status_callback(f"Scanning cached Scryfall bulk data: {percent}%")
+                    last_report = percent
+
+            def next_character():
+                nonlocal position
+                while True:
+                    while position < len(buffer) and buffer[position].isspace():
+                        position += 1
+                    if position < len(buffer):
+                        return buffer[position]
+                    if eof:
+                        raise ValueError("Truncated Scryfall bulk data.")
+                    refill()
+
+            if next_character() != "[":
+                raise ValueError("Scryfall bulk data did not contain a card list.")
+            position += 1
+            first = True
+            while True:
+                character = next_character()
+                if character == "]":
+                    return
+                if not first:
+                    if character != ",":
+                        raise ValueError("Missing separator in Scryfall bulk data.")
+                    position += 1
+                    next_character()
+                while True:
+                    try:
+                        card, end = decoder.raw_decode(buffer, position)
+                        break
+                    except json.JSONDecodeError:
+                        if eof:
+                            raise
+                        refill()
+                if not isinstance(card, dict):
+                    raise ValueError("Invalid card in Scryfall bulk data.")
+                position = end
+                first = False
+                yield card
 
     def _options_from_cards(
         self,
@@ -788,8 +1045,6 @@ class ScryfallClient:
         downloaded_sources: list[Path] = []
         seen_urls: set[str] = set()
         for card in sorted(cards, key=lambda item: (item.get("released_at") or "", item.get("set") or "")):
-            if not is_allowed_scryfall_print(card):
-                continue
             if is_art_series_print(card):
                 continue
             if hide_promos and is_promo_scryfall_print(card):
@@ -822,6 +1077,8 @@ class ScryfallClient:
                     cache_path=self.image_dir / cache_name,
                     preview_url=str(face.get("preview_url") or png_url),
                     preference_categories=art_preference_categories_for_card(card),
+                    foil_only=is_foil_only_print(card),
+                    is_double_sided=is_double_sided_card(card),
                 )
                 if download_missing:
                     if self._download_png(option, status_callback):
@@ -885,15 +1142,16 @@ class ScryfallClient:
         oracle_id = str(exact.get("oracle_id") or "") if exact else ""
         if not oracle_id:
             return [], ""
-        return self._search_prints(oracle_id, status_callback), oracle_id
+        return self._search_prints(oracle_id, status_callback, card_name=card_name), oracle_id
 
     def _cards_from_bulk(self, card_name: str, status_callback, force_refresh: bool = False) -> list[dict]:
-        self._ensure_bulk_loaded(status_callback, force_refresh=force_refresh)
-        if not self._bulk_index:
-            return []
-        key = normalize_name(card_name)
-        cards = self._bulk_index.get(key, [])
-        return sorted(cards, key=lambda item: (item.get("released_at") or "", item.get("set") or ""))
+        bulk_path = self.bulk_dir / BULK_DEFAULT_CARDS_NAME
+        if force_refresh or not bulk_path.exists():
+            self._refresh_bulk_file(bulk_path, self.bulk_dir / BULK_DEFAULT_CARDS_META_NAME, status_callback)
+            self._bulk_matches.clear()
+            self._bulk_index = None
+            self._bulk_cards = None
+        return self._cards_from_cached_bulk(card_name, status_callback)
 
     def _ensure_bulk_loaded(self, status_callback, force_refresh: bool = False) -> None:
         if self._bulk_cards is not None and self._bulk_index is not None:
@@ -915,7 +1173,8 @@ class ScryfallClient:
     def _refresh_bulk_file(self, bulk_path: Path, meta_path: Path, status_callback) -> None:
         status_callback("Checking Scryfall bulk data")
         bulk_meta = self._request_json(SCRYFALL_BULK_DEFAULT_CARDS_URL, status_callback=status_callback)
-        download_uri = str(bulk_meta.get("download_uri") or "")
+        jsonl_uri = str(bulk_meta.get("jsonl_download_uri") or "")
+        download_uri = str(bulk_meta.get("download_uri") or jsonl_uri)
         updated_at = str(bulk_meta.get("updated_at") or "")
         if not download_uri:
             raise RuntimeError("Scryfall bulk data response did not include a download URI.")
@@ -926,6 +1185,7 @@ class ScryfallClient:
             except (OSError, json.JSONDecodeError):
                 cached_meta = {}
             if cached_meta.get("updated_at") == updated_at:
+                meta_path.touch()
                 status_callback("Scryfall bulk data is already current")
                 return
 
@@ -933,12 +1193,41 @@ class ScryfallClient:
         self._respect_rate_limit()
         request = urllib.request.Request(download_uri, headers={"User-Agent": USER_AGENT})
         tmp_path = bulk_path.with_suffix(".tmp")
+        if download_uri == jsonl_uri:
+            with urllib.request.urlopen(request, timeout=180) as response, gzip.GzipFile(fileobj=response) as compressed, io.TextIOWrapper(compressed, encoding="utf-8") as lines, tmp_path.open("w", encoding="utf-8") as handle:
+                handle.write("[")
+                count = 0
+                for line in lines:
+                    if not line.strip():
+                        continue
+                    card = json.loads(line)
+                    if not isinstance(card, dict):
+                        raise ValueError("Invalid card in Scryfall bulk download.")
+                    if count:
+                        handle.write(",\n")
+                    handle.write(json.dumps(card, ensure_ascii=False, separators=(",", ":")))
+                    count += 1
+                    if count % 10000 == 0:
+                        status_callback(f"Updating Scryfall bulk data: {count:,} printings")
+                if not count:
+                    raise ValueError("Empty Scryfall bulk download.")
+                handle.write("]")
+            tmp_path.replace(bulk_path)
+            meta_path.write_text(json.dumps(bulk_meta, indent=2), encoding="utf-8")
+            return
         with urllib.request.urlopen(request, timeout=180) as response, tmp_path.open("wb") as handle:
+            downloaded = 0
+            last_report = 0
+            total = int(bulk_meta.get("size") or 0)
             while True:
                 chunk = response.read(1024 * 1024)
                 if not chunk:
                     break
                 handle.write(chunk)
+                downloaded += len(chunk)
+                if downloaded - last_report >= 16 * 1024 * 1024:
+                    status_callback(f"Updating Scryfall bulk data: {downloaded // (1024 * 1024)} / {total // (1024 * 1024)} MB")
+                    last_report = downloaded
         tmp_path.replace(bulk_path)
         meta_path.write_text(json.dumps(bulk_meta, indent=2), encoding="utf-8")
 
@@ -946,8 +1235,6 @@ class ScryfallClient:
         index: dict[str, list[dict]] = {}
         seen_by_key: dict[str, set[str]] = {}
         for card in cards:
-            if not is_allowed_scryfall_print(card):
-                continue
             card_id = str(card.get("id") or "")
             if not card_id:
                 continue
@@ -966,9 +1253,13 @@ class ScryfallClient:
                 index.setdefault(key, []).append(card)
         return index
 
-    def _search_prints(self, oracle_id: str, status_callback=None) -> list[dict]:
+    def _search_prints(self, oracle_id: str, status_callback=None, card_name: str = "") -> list[dict]:
         query = f"oracleid:{oracle_id}"
-        params = {"q": query, "unique": "prints", "order": "released", "include_extras": "true"}
+        if card_name:
+            # Tokens can share a name but have different rules and oracle IDs.
+            # Keep the oracle clause for split-card/face-name lookups as well.
+            query = f"({query} or !{json.dumps(card_name, ensure_ascii=False)})"
+        params = {"q": query, "unique": "prints", "order": "released", "include_extras": "true", "include_variations": "true"}
         cards: list[dict] = []
         url = SCRYFALL_SEARCH_URL + "?" + urllib.parse.urlencode(params)
         while url:

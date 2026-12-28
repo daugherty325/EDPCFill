@@ -9,6 +9,7 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
@@ -23,6 +24,29 @@ _GPU_LOCK = threading.Lock()
 
 class UpscaleError(RuntimeError):
     pass
+
+
+@lru_cache(maxsize=512)
+def _valid_upscale(source_path: str, source_stamp: int, output_path: str,
+                   output_stamp: int, output_bytes: int) -> bool:
+    """GPU success does not guarantee usable pixels; validate cached outputs too."""
+    del source_stamp, output_stamp, output_bytes  # Cache invalidation keys.
+    try:
+        with Image.open(source_path) as original, Image.open(output_path) as output:
+            if output.size != (original.width * OUTPUT_SCALE, original.height * OUTPUT_SCALE):
+                return False
+            output.load()
+            rgba = output.convert("RGBA")
+            if rgba.getchannel("A").getextrema()[1] == 0:
+                return False
+            # Keep legitimately dark art, but reject a blank GPU result when
+            # the original contains visible content.
+            extrema = rgba.convert("RGB").getextrema()
+            if max(high for low, high in extrema) <= 2:
+                return max(high for low, high in original.convert("RGB").getextrema()) <= 2
+            return True
+    except (OSError, ValueError):
+        return False
 
 
 class UpscaleCache:
@@ -65,11 +89,16 @@ class UpscaleCache:
                 """
             )
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self):
         connection = sqlite3.connect(self.database_path, timeout=30)
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("PRAGMA busy_timeout=30000")
-        return connection
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA busy_timeout=30000")
+            with connection:
+                yield connection
+        finally:
+            connection.close()
 
     def _source_key(self, source: Path) -> str:
         resolved = source.expanduser().resolve()
@@ -107,12 +136,40 @@ class UpscaleCache:
             and scale == OUTPUT_SCALE
             and derived.exists()
             and derived.stat().st_size > 0
+            and _valid_upscale(str(source), stat.st_mtime_ns, str(derived),
+                               derived.stat().st_mtime_ns, derived.stat().st_size)
         ):
             return derived
         return source
 
     def is_cached(self, source: Path) -> bool:
         return self.cached_path(source).resolve() != source.expanduser().resolve()
+
+    def cached_paths_for_display(self, sources) -> dict[Path, Path]:
+        """Read UI cache hints in one query; printing still validates the pixels."""
+        sources = list(dict.fromkeys(sources))
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT source_key, source_size, source_mtime_ns, model_id, output_scale, output_path FROM upscales"
+            ).fetchall()
+        manifest = {row[0]: row[1:] for row in rows}
+        results = {}
+        for source in sources:
+            results[source] = source
+            row = manifest.get(self._source_key(source))
+            if not row:
+                continue
+            size, stamp, model, scale, output = row
+            try:
+                source_stat = source.stat()
+                derived = Path(output)
+                if (size == source_stat.st_size and stamp == source_stat.st_mtime_ns
+                        and model == MODEL_ID and scale == OUTPUT_SCALE
+                        and derived.stat().st_size > 0):
+                    results[source] = derived
+            except OSError:
+                pass
+        return results
 
     def ensure_upscaled(self, source: Path, status_callback=None) -> Path:
         results = self.ensure_batch([source], status_callback=status_callback)
@@ -140,10 +197,33 @@ class UpscaleCache:
             if status_callback:
                 status_callback(f"AI upscaling {len(pending)} new image(s)")
             with self._process_lock(status_callback):
-                completed = self._run_batch(pending, progress_callback=progress_callback)
-            results.update(completed)
+                remaining = pending[:]
+                last_error = ""
+                for attempt in range(3):
+                    if attempt and status_callback:
+                        status_callback(f"Retrying {len(remaining)} failed AI upscale(s), attempt {attempt + 1}/3")
+                    # Retry individually with smaller tiles and one GPU worker.
+                    batches = [remaining] if attempt == 0 else [[source] for source in remaining]
+                    for batch in batches:
+                        try:
+                            self._run_batch(batch, progress_callback=progress_callback,
+                                            conservative=attempt > 0,
+                                            status_callback=status_callback)
+                        except (OSError, UpscaleError) as exc:
+                            last_error = str(exc)
+                    results.update({source: self.cached_path(source) for source in remaining})
+                    remaining = [source for source in remaining if results[source] == source]
+                    if not remaining:
+                        break
+            if remaining:
+                raise UpscaleError(
+                    f"AI upscaling failed for {len(remaining)} image(s) after 3 attempts. "
+                    "Printing is blocked until valid AI upscales are ready. "
+                    "Restart Windows if you recently updated your GPU driver, then try Print setup again. "
+                    + last_error[-500:]
+                )
             if status_callback:
-                status_callback(f"AI upscaling complete for {len(completed)}/{len(pending)} image(s)")
+                status_callback(f"AI upscaling complete for {len(pending)}/{len(pending)} image(s)")
         return results
 
     @contextmanager
@@ -190,7 +270,8 @@ class UpscaleCache:
             return False
         return True
 
-    def _run_batch(self, sources: list[Path], progress_callback=None) -> dict[Path, Path]:
+    def _run_batch(self, sources: list[Path], progress_callback=None, conservative=False,
+                   status_callback=None) -> dict[Path, Path]:
         batch_root = self.work_dir / uuid4().hex
         input_dir = batch_root / "input"
         model_output_dir = batch_root / "model-output"
@@ -201,10 +282,18 @@ class UpscaleCache:
             for index, source in enumerate(sources):
                 name = f"{index:05d}_{source.stem}{source.suffix.lower()}"
                 staged = input_dir / name
-                try:
-                    os.link(source, staged)
-                except OSError:
-                    shutil.copy2(source, staged)
+                with Image.open(source) as original:
+                    has_alpha = 'A' in original.getbands() or 'transparency' in original.info
+                    if has_alpha:
+                        # The bundled Vulkan runtime can lose the device on its
+                        # alpha path. Infer RGB only; restore source alpha below.
+                        staged = staged.with_suffix('.png')
+                        original.convert('RGB').save(staged)
+                    else:
+                        try:
+                            os.link(source, staged)
+                        except OSError:
+                            shutil.copy2(source, staged)
                 source_names[Path(name).stem] = source
 
             command = [
@@ -222,9 +311,9 @@ class UpscaleCache:
                 "-g",
                 "0",
                 "-t",
-                "256",
+                "128" if conservative else "256",
                 "-j",
-                "1:2:2",
+                "1:1:1" if conservative else "1:2:2",
                 "-f",
                 "webp",
             ]
@@ -257,7 +346,9 @@ class UpscaleCache:
                 raise UpscaleError(details[-2000:])
 
             completed: dict[Path, Path] = {}
-            for stem, source in source_names.items():
+            for index, (stem, source) in enumerate(source_names.items(), start=1):
+                if status_callback:
+                    status_callback(f"Validating and saving AI-upscaled arts: {index}/{len(sources)}")
                 model_output = model_output_dir / f"{stem}.webp"
                 if not model_output.exists():
                     continue
@@ -266,11 +357,21 @@ class UpscaleCache:
                 temporary_final = final_path.with_name(f".{final_path.stem}.{uuid4().hex}.tmp.webp")
                 with Image.open(source) as original, Image.open(model_output) as upscaled:
                     target_size = (original.width * OUTPUT_SCALE, original.height * OUTPUT_SCALE)
-                    if upscaled.size == target_size:
+                    has_alpha = 'A' in original.getbands() or 'transparency' in original.info
+                    if upscaled.size == target_size and not has_alpha:
                         shutil.copy2(model_output, temporary_final)
                     else:
                         reduced = upscaled.resize(target_size, Image.Resampling.LANCZOS)
+                        if has_alpha:
+                            reduced = reduced.convert('RGBA')
+                            reduced.putalpha(original.convert('RGBA').getchannel('A').resize(
+                                target_size, Image.Resampling.LANCZOS))
                         reduced.save(temporary_final, format="WEBP", lossless=True, quality=100, method=4)
+                if not _valid_upscale(str(source), source.stat().st_mtime_ns,
+                                      str(temporary_final), temporary_final.stat().st_mtime_ns,
+                                      temporary_final.stat().st_size):
+                    temporary_final.unlink(missing_ok=True)
+                    continue
                 os.replace(temporary_final, final_path)
                 self._record(source, final_path)
                 completed[source] = final_path
